@@ -4,6 +4,7 @@ import { api } from "../../scripts/api.js";
 const NODE_CLASS = "MiniMaxH3Easy";
 const IMAGE_CLASS = "MiniMaxH3EasyImage";
 const IMAGE_LOADER_CLASS = "MiniMaxH3EasyImageLoader";
+const IMAGE_ADAPTER_CLASS = "MiniMaxH3EasyImageModelAdapter";
 const IMAGE_OUTPUT_CLASS = "MiniMaxH3EasyImageOutput";
 const IMAGE_MAX_REFERENCES = 16;
 const CONTEXT_SEGMENTS_CLASS = "MiniMaxH3EasyContextSegments";
@@ -189,6 +190,7 @@ const TEXT = {
     selectedVideoContextTitle: ZH_BROWSER ? "MiniMax H3 Easy 已选视频上下文" : "MiniMax H3 Easy Selected Video Context",
     loaderTitle: ZH_BROWSER ? "MiniMax H3 Easy \u52a0\u8f7d\u5668" : "MiniMax H3 Easy Loader",
     adapterTitle: ZH_BROWSER ? "MiniMax H3 Easy \u6a21\u578b\u4e2d\u8f6c" : "MiniMax H3 Easy Model Bridge",
+    imageAdapterTitle: ZH_BROWSER ? "MiniMax H3 Easy \u56fe\u7247\u6a21\u578b\u4e2d\u8f6c" : "MiniMax H3 Easy Image Model Bridge",
     mediaBridgeTitle: ZH_BROWSER ? "MiniMax H3 Easy \u5a92\u4f53\u4e2d\u8f6c" : "MiniMax H3 Easy Media Bridge",
     mediaLoaderTitle: ZH_BROWSER ? "MiniMax H3 Easy \u5a92\u4f53\u52a0\u8f7d\u5668" : "MiniMax H3 Easy Media Loader",
     mediaSplitterTitle: ZH_BROWSER ? "MiniMax H3 Easy \u5a92\u4f53\u62c6\u5206" : "MiniMax H3 Easy Media Splitter",
@@ -245,6 +247,9 @@ const TEXT = {
     mentionByFilename: ZH_BROWSER ? "\u6309\u6587\u4ef6\u540d" : "By filename",
     mentionByIndex: ZH_BROWSER ? "\u6309\u5e8f\u53f7" : "By index",
     bundle: ZH_BROWSER ? "H3 \u6a21\u578b\u7ec4\u5408" : "H3 model bundle",
+    imageBundle: ZH_BROWSER ? "H3 \u56fe\u7247\u6a21\u578b\u7ec4\u5408" : "H3 image bundle",
+    imageModelInput: ZH_BROWSER ? "\u56fe\u7247\u4e3b\u6a21\u578b" : "Image model",
+    imageVae: ZH_BROWSER ? "\u56fe\u7247 VAE" : "Image VAE",
     fl2vaModel: ZH_BROWSER ? "FL2VA \u6a21\u578b" : "FL2VA model",
     ref2vaModel: ZH_BROWSER ? "REF2VA \u6a21\u578b" : "REF2VA model",
     textEncoder: ZH_BROWSER ? "\u6587\u672c\u7f16\u7801\u5668" : "Text encoder",
@@ -558,6 +563,10 @@ function isImageNode(node) {
 
 function isImageLoader(node) {
     return nodeMatchesClass(node, IMAGE_LOADER_CLASS, "MiniMax H3 Easy Image Loader", "__h3EasyImageLoaderInstalled");
+}
+
+function isImageAdapter(node) {
+    return nodeMatchesClass(node, IMAGE_ADAPTER_CLASS, TEXT.imageAdapterTitle, "__h3EasyImageAdapterInstalled");
 }
 
 function isImageOutput(node) {
@@ -913,6 +922,17 @@ function localizeNodeInstance(node) {
         for (const output of node.outputs || []) setLocalizedSlotLabel(output, ZH_BROWSER ? "H3 \u56fe\u7247\u6a21\u578b\u7ec4\u5408" : "H3 image bundle");
         return;
     }
+    if (isImageAdapter(node)) {
+        node.title = TEXT.imageAdapterTitle;
+        const labels = {
+            image_model: TEXT.imageModelInput,
+            text_encoder: TEXT.textEncoder,
+            image_vae: TEXT.imageVae,
+        };
+        for (const input of node.inputs || []) if (labels[input.name]) setLocalizedSlotLabel(input, labels[input.name]);
+        for (const output of node.outputs || []) setLocalizedSlotLabel(output, TEXT.imageBundle);
+        return;
+    }
     if (isMediaSplitter(node)) {
         node.title = TEXT.mediaSplitterTitle;
         const countLabels = {
@@ -1168,10 +1188,12 @@ function localizeNodeDefinition(nodeData) {
         nodeData.category = TEXT.category;
         return;
     }
-    if (nodeData?.name === IMAGE_CLASS || nodeData?.name === IMAGE_LOADER_CLASS) {
+    if (nodeData?.name === IMAGE_CLASS || nodeData?.name === IMAGE_LOADER_CLASS || nodeData?.name === IMAGE_ADAPTER_CLASS) {
         nodeData.display_name = nodeData.name === IMAGE_CLASS
             ? (ZH_BROWSER ? "MiniMax H3 Easy \u56fe\u7247" : "MiniMax H3 Easy Image")
-            : (ZH_BROWSER ? "MiniMax H3 Easy \u56fe\u7247\u6a21\u578b\u52a0\u8f7d\u5668" : "MiniMax H3 Easy Image Loader");
+            : nodeData.name === IMAGE_LOADER_CLASS
+            ? (ZH_BROWSER ? "MiniMax H3 Easy \u56fe\u7247\u6a21\u578b\u52a0\u8f7d\u5668" : "MiniMax H3 Easy Image Loader")
+            : TEXT.imageAdapterTitle;
         nodeData.category = TEXT.category;
         return;
     }
@@ -8352,9 +8374,10 @@ function installLoaderNode(nodeType, nodeData) {
 }
 
 function installAdapterNode(nodeType, nodeData) {
-    if (nodeData?.name !== ADAPTER_CLASS) return;
-    if (nodeType.prototype.__h3EasyAdapterInstalled) return;
-    nodeType.prototype.__h3EasyAdapterInstalled = true;
+    if (![ADAPTER_CLASS, IMAGE_ADAPTER_CLASS].includes(nodeData?.name)) return;
+    const installedMarker = nodeData.name === IMAGE_ADAPTER_CLASS ? "__h3EasyImageAdapterInstalled" : "__h3EasyAdapterInstalled";
+    if (nodeType.prototype[installedMarker]) return;
+    nodeType.prototype[installedMarker] = true;
     const originalCreated = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function onNodeCreatedH3Adapter() {
         const result = originalCreated?.apply(this, arguments);
