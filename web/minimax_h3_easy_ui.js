@@ -3908,22 +3908,41 @@ function activePromptDoc(node) {
     return getSlotDoc(slot, promptSourceMode(node));
 }
 
-function activePromptDocHasParts(node) {
-    const slot = activeSlot(node);
-    if (!slot) return false;
-    const doc = getSlotDoc(slot, promptSourceMode(node));
-    return Array.isArray(doc?.parts);
-}
-
 // 编辑器此刻显示的是"回退内容"（当前容器为空，显示的是别处内容）还是自己的内容。
-// 回退态下 blur/其他过路 sync 绝不能落盘，否则会把别槽内容写进空容器（槽内容互相污染的根因）。
-// 用户真正键入后立即解除回退态。
+// 回退态下只要 DOM 没被改动，blur/保存/切换这些过路 sync 绝不能落盘，否则会把别槽内容写进空容器
+// （槽内容互相污染的根因）。但"没改动"必须靠内容比对判定，不能只看一个布尔标记：
+// 粘贴、回车换行、#/~ 插入、引用 chip 插入、边界退格这些路径都会 preventDefault 自己改 DOM，
+// 不产生 input 事件；若仅靠 input 清标记，这些改动会一直被当成"回退内容"丢掉，切走即丢（2026-11-28 用户报的正是此 bug）。
 function isEditorShowingFallback(node) {
     return Boolean(node?.__h3EditorFallback);
 }
 
+function normalizeFallbackText(value) {
+    // 只抹掉编辑器注入的噪声（零宽占位、加粗用的 nbsp），换行/空格差异必须保留：
+    // 用户"只按了一个回车"也是真改动，trim 掉会把它当成没动过，白改一次。
+    return String(value ?? "")
+        .replaceAll("\u200B", "")
+        .replaceAll(CARET_SENTINEL, "")
+        .replace(/\u00A0/g, " ");
+}
+
+// DOM 是否已经偏离"当初填进去的回退内容"：偏离 = 用户真的改了，必须落盘。
+function editorContentDiffersFromFallback(node, editor) {
+    if (!editor) return false;
+    const baseline = normalizeFallbackText(node?.__h3EditorFallbackBaseline);
+    let text = "";
+    try {
+        text = promptDocTextFromParts(serializeEditorDoc(editor).parts);
+    } catch {
+        return true;
+    }
+    return normalizeFallbackText(text) !== baseline;
+}
+
 function clearEditorFallbackFlag(node) {
-    if (node?.__h3EditorFallback) node.__h3EditorFallback = false;
+    if (!node) return;
+    if (node.__h3EditorFallback) node.__h3EditorFallback = false;
+    node.__h3EditorFallbackBaseline = null;
 }
 
 function storeActivePromptDoc(node, doc) {
@@ -3949,16 +3968,16 @@ function syncPromptWidgetFallback(node) {
         const originalDoc = slot?.original;
         if (originalDoc) {
             text = Array.isArray(originalDoc.parts) ? promptDocTextFromParts(originalDoc.parts) : String(originalDoc.text || "");
-            fallback = true;
-        } else {
-            fallback = true;
         }
+        fallback = true;
     } else {
         fallback = true;
     }
     widget.value = text;
     if (widget._state) widget._state.value = text;
     node.__h3EditorFallback = fallback;
+    // 记下回退时实际填进编辑器的文本，作为"用户是否改过"的比对基准（见 editorContentDiffersFromFallback）。
+    node.__h3EditorFallbackBaseline = fallback ? text : null;
 }
 
 function migrateLegacyPromptSlots(node) {
@@ -4139,8 +4158,14 @@ function syncPromptFromEditor(node, markDirty = true) {
     const editor = node?.__h3Editor;
     const widget = getWidget(node, "prompt");
     if (!editor || !widget || node.__h3EditorSyncing) return;
-    // 回退显示态（当前容器为空、屏幕上是别处内容）禁止落盘，防跨容器污染。
-    if (isEditorShowingFallback(node)) return;
+    // 回退显示态（当前容器为空、屏幕上是别处内容）且 DOM 未被改动 → 禁止落盘，防跨容器污染。
+    // 改过就解除回退态照常写入：粘贴/换行/插入引用等路径不触发 input，这里是它们唯一的落盘机会。
+    let fallbackResolved = false;
+    if (isEditorShowingFallback(node)) {
+        if (!editorContentDiffersFromFallback(node, editor)) return;
+        clearEditorFallbackFlag(node);
+        fallbackResolved = true;
+    }
     node.__h3EditorSyncing = true;
     try {
         const doc = serializeEditorDoc(editor);
@@ -4158,6 +4183,8 @@ function syncPromptFromEditor(node, markDirty = true) {
     } finally {
         node.__h3EditorSyncing = false;
     }
+    // 空容器刚被写上内容 → 刷新"优化后"的 is-empty 弱化样式。
+    if (fallbackResolved) syncPromptSourceButton(node);
 }
 
 function clonePromptDoc(doc) {
@@ -5392,8 +5419,9 @@ function togglePromptSource(node, next) {
     if (!node?.__h3Editor) return;
     const source = next === PROMPT_SOURCE_OPTIMIZED ? PROMPT_SOURCE_OPTIMIZED : PROMPT_SOURCE_ORIGINAL;
     if (promptSourceMode(node) === source) return;
-    // 只在当前容器已有内容（编辑器显示的是它自己）时落盘；空容器回退显示的是别的内容，落盘会污染它。
-    if (activePromptDocHasParts(node)) syncPromptFromEditor(node, false);
+    // 切换前无条件落盘：是否真该写由 syncPromptFromEditor 内部判定（回退态且 DOM 未改动才跳过）。
+    // 之前用 activePromptDocHasParts 当门禁，空容器里刚粘贴/插行但还没落盘的改动会被直接丢掉。
+    syncPromptFromEditor(node, false);
     setPromptSourceMode(node, source);
     syncPromptWidgetFallback(node);
     renderEditorFromNode(node, true);
@@ -5412,7 +5440,7 @@ function togglePromptSlot(node, nextId) {
     if (!node?.__h3Editor) return;
     const targetId = Number(nextId);
     if (!Number.isFinite(targetId) || targetId === Number(activeSlotId(node))) return;
-    if (activePromptDocHasParts(node)) syncPromptFromEditor(node, false);
+    syncPromptFromEditor(node, false);
     setActiveSlotId(node, targetId);
     syncPromptWidgetFallback(node);
     renderEditorFromNode(node, true);
@@ -5430,7 +5458,8 @@ function togglePromptSlot(node, nextId) {
 function addPromptSlot(node) {
     const slots = promptSlots(node);
     if (!node?.__h3Editor || !slots || slots.length >= MAX_PROMPT_SLOTS) return;
-    if (activePromptDocHasParts(node)) syncPromptFromEditor(node, false);
+    // 深拷贝前先落盘，保证新槽拿到的是编辑器里最新的内容。
+    syncPromptFromEditor(node, false);
     const current = activeSlot(node);
     const maxId = slots.reduce((max, slot) => Math.max(max, Number(slot?.id) || 0), 0);
     const slot = {
