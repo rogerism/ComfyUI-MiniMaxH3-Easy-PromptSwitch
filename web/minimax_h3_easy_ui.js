@@ -33,7 +33,7 @@ const PROMPT_SOURCE_PROP = "minimax_h3_prompt_active_source";
 const PROMPT_OPTIMIZED_DOC_PROP = "minimax_h3_prompt_optimized_doc";
 const PROMPT_SOURCE_ORIGINAL = "original";
 const PROMPT_SOURCE_OPTIMIZED = "optimized";
-const MAX_PROMPT_SLOTS = 12;
+const MAX_PROMPT_SLOTS = 16;
 const PROMPT_OPTIMIZER_SETTINGS_ENDPOINT = "/minimax_h3_easy/prompt_optimizer_settings";
 const PROMPT_OPTIMIZER_SETTINGS_DEFAULTS = Object.freeze({
     api_format: "openai",
@@ -156,8 +156,11 @@ const TEXT = {
     slotAdd: ZH_BROWSER ? "\u65b0\u589e\u63d0\u793a\u8bcd\u69fd\u4f4d\uff08\u590d\u5236\u5f53\u524d\u5185\u5bb9\uff09" : "Add prompt slot (copies current content)",
     slotAddFull: ZH_BROWSER ? "\u69fd\u4f4d\u5df2\u8fbe\u4e0a\u9650" : "Slot limit reached",
     slotRemove: ZH_BROWSER ? "\u5220\u9664\u6b64\u69fd\u4f4d" : "Remove this slot",
+    slotRemoveConfirm: ZH_BROWSER ? "\u518d\u70b9\u4e00\u6b21\u786e\u8ba4\u5220\u9664" : "Click again to confirm",
+    slotRemoveLabel: ZH_BROWSER ? "\u5220\u9664" : "Delete",
     slotRemoveLast: ZH_BROWSER ? "\u81f3\u5c11\u4fdd\u7559\u4e00\u4e2a\u69fd\u4f4d" : "At least one slot is required",
     slotRenameHint: ZH_BROWSER ? "\u70b9\u51fb\u7f16\u8f91\u69fd\u4f4d\u540d\u79f0" : "Click to edit slot name",
+    slotRenamePlaceholder: ZH_BROWSER ? "\u8f93\u5165\u69fd\u4f4d\u540d\u79f0" : "Slot name",
     slotDefaultName: ZH_BROWSER ? "\u69fd" : "Slot",
     regeneratePrompt: ZH_BROWSER ? "\u91cd\u65b0\u751f\u6210" : "Regenerate",
     optimizerSettings: ZH_BROWSER ? "\u63d0\u793a\u8bcd\u4f18\u5316\u8bbe\u7f6e" : "Prompt optimization settings",
@@ -5486,15 +5489,8 @@ function removePromptSlot(node, slotId) {
     if (!slots || slots.length <= 1) return;
     const index = slots.findIndex((slot) => Number(slot?.id) === Number(slotId));
     if (index < 0) return;
-    const target = slots[index];
-    // 非空槽（原文或优化后任一有内容）删除前二次确认，防误删丢文本。
-    if (slotDocHasContent(target, PROMPT_SOURCE_ORIGINAL) || slotDocHasContent(target, PROMPT_SOURCE_OPTIMIZED)) {
-        const name = String(target?.name || "").trim() || `${TEXT.slotDefaultName}${index + 1}`;
-        const message = ZH_BROWSER
-            ? `删除槽位「${name}」？其中保存的提示词内容将一并删除，且无法恢复。`
-            : `Remove slot "${name}"? Its saved prompt content will be deleted and cannot be recovered.`;
-        if (!globalThis.confirm?.(message)) return;
-    }
+    // 不再弹 confirm：入口只有浮窗右上角那颗按钮，且本身是"点两下才删"（第一下变红待确认），
+    // 已经挡住了误删，没必要再弹一个系统对话框打断操作。
     // 必须先判定"删的是不是激活槽"再 splice：splice 后被删 id 已不存在，
     // activeSlotId 会兜底成槽 1，导致激活判断失效（指针漂移 → 槽 1 被覆盖的根因）。
     const isActive = Number(activeSlotId(node)) === Number(slotId);
@@ -5522,6 +5518,448 @@ function slotDisplayName(node, slot) {
     return `${TEXT.slotDefaultName}${index >= 0 ? index + 1 : 1}`;
 }
 
+// 槽位 hover 浮窗，替代原生 title 提示（原生 tooltip 延迟长、样式不可控，深色主题下很突兀）。
+// 浮窗嵌在 .h3-prompt-editor-tools 里做绝对定位，和删除角标同一层级：脚本 DOM 跟着节点
+// 一起被画布缩放，字号观感才和按钮一致。挂在槽位组内会被它的 overflow 裁掉。
+const promptSlotTipState = { element: null, anchor: null, rootElement: null, hideTimer: 0, watching: false };
+// 浮窗与锚点之间的缝：箭头正好填满这段距离，指针从按钮能一路滑进浮窗，不会踩空掉下去。
+const PROMPT_SLOT_TIP_GAP = 5;
+// 名字区（输入框）的宽度范围；浮窗总宽 = 名字区 + 序号格 + 删除钮 + 内边距边框 + 两段缝。
+const PROMPT_SLOT_TIP_MIN_WIDTH = 40;
+const PROMPT_SLOT_TIP_MAX_WIDTH = 150;
+const PROMPT_SLOT_TIP_ARROW_INSET = 10;
+// 序号格与删除钮都是 15px，左右对称，中间的名字才是相对整块浮窗真正居中。
+const PROMPT_SLOT_TIP_SIDE_SIZE = 15;
+// 边框左右 2 + 内边距左右 14 = 16；row 里两段 4px 缝 = 8。
+const PROMPT_SLOT_TIP_CHROME_WIDTH = 16;
+const PROMPT_SLOT_TIP_ROW_GAP = 4;
+// 指针离开「按钮 ∪ 浮窗」之后才隐藏；这个值只决定"离开后多久收"，不再承担"能不能移进去"。
+const PROMPT_SLOT_TIP_HIDE_DELAY = 200;
+// 删除按钮点了第一下之后的待确认时长，超时自动还原。
+const PROMPT_SLOT_TIP_CONFIRM_DELAY = 2600;
+
+// 浮窗宽度跟着标题长度走（不塞测量节点，按字符宽度估算：全角算一个字宽，半角约 0.6）。
+function promptSlotTipTextWidth(text) {
+    let width = 0;
+    for (const char of String(text || "")) {
+        width += (char.codePointAt(0) || 0) > 0x2e7f ? 11 : 6.6;
+    }
+    return width;
+}
+
+function promptSlotTipInputWidth(text) {
+    const raw = promptSlotTipTextWidth(text) + 8; // 输入框左右内边距 + 留一点余量，免得刚好卡出省略号
+    return Math.round(Math.min(PROMPT_SLOT_TIP_MAX_WIDTH, Math.max(PROMPT_SLOT_TIP_MIN_WIDTH, raw)));
+}
+
+// 浮窗总宽：序号格 + 名字区 + 删除钮 + 两段缝 + 内边距边框。名字越长整体越宽，不是固定值。
+function promptSlotTipWidth(text, options) {
+    const removable = Boolean(options?.removable);
+    const sides = PROMPT_SLOT_TIP_SIDE_SIZE + (removable ? PROMPT_SLOT_TIP_SIDE_SIZE : 0);
+    const gaps = PROMPT_SLOT_TIP_ROW_GAP * (removable ? 2 : 1);
+    return Math.round(PROMPT_SLOT_TIP_CHROME_WIDTH + sides + gaps + promptSlotTipInputWidth(text));
+}
+
+function promptSlotTipHost(anchor) {
+    return anchor?.closest?.(".h3-prompt-editor-tools") || null;
+}
+
+// 只负责取/建元素，不改 state.element —— 改在这里会让 showPromptSlotTip 认不出"上一个浮窗"。
+function promptSlotTipElement(host) {
+    const decorate = (tip) => {
+        // 可交互浮窗（改名输入框）需要指针能进得去；两者之间隔着箭头那几像素，所以要"延迟隐藏"。
+        tip.addEventListener("pointerenter", clearPromptSlotTipTimer);
+        tip.addEventListener("pointerleave", scheduleHidePromptSlotTip);
+        // 点浮窗任意位置都落到输入框上，不用非要点中那一行小字。
+        tip.addEventListener("pointerdown", (event) => {
+            if (!tip.classList.contains("is-interactive")) return;
+            const input = tip.querySelector?.("input");
+            if (!input) return;
+            // 按在浮窗留白上也不能让输入框失焦 —— 失焦就等于提交并关窗了。
+            event.preventDefault();
+            if (document.activeElement === input) return;
+            input.focus();
+            input.select?.();
+        });
+        return tip;
+    };
+    if (host) {
+        if (host.__h3PromptSlotTip?.isConnected) return host.__h3PromptSlotTip;
+        const tip = document.createElement("div");
+        tip.className = "h3-prompt-slot-tip";
+        tip.setAttribute("role", "tooltip");
+        host.append(tip);
+        host.__h3PromptSlotTip = tip;
+        return decorate(tip);
+    }
+    if (promptSlotTipState.rootElement?.isConnected) return promptSlotTipState.rootElement;
+    const tip = document.createElement("div");
+    tip.className = "h3-prompt-slot-tip is-fixed";
+    tip.setAttribute("role", "tooltip");
+    document.body.append(tip);
+    promptSlotTipState.rootElement = tip;
+    return decorate(tip);
+}
+
+function clearPromptSlotTipTimer() {
+    if (!promptSlotTipState.hideTimer) return;
+    globalThis.clearTimeout(promptSlotTipState.hideTimer);
+    promptSlotTipState.hideTimer = 0;
+}
+
+// 浮窗里正在输入时不许关，否则指针一离开浮窗改名就断了。
+function promptSlotTipIsEditing() {
+    const tip = promptSlotTipState.element;
+    const active = document.activeElement;
+    return Boolean(tip && active && tip.contains(active));
+}
+
+function hidePromptSlotTip() {
+    clearPromptSlotTipTimer();
+    if (promptSlotTipIsEditing()) return;
+    const tip = promptSlotTipState.element;
+    if (tip) resetPromptSlotTipRemove(tip);
+    promptSlotTipState.anchor = null;
+    stopPromptSlotTipHoverWatch();
+    tip?.classList.remove("is-visible");
+}
+
+// 【关键】悬停区 = 按钮 ∪ 浮窗。指针只要还在这两块矩形里（含箭头那一小段缝），浮窗就不许消失。
+// 不再靠"离开按钮后压一个计时器，赌指针能赶在到点前进浮窗"——那套在画布缩放下必输。
+function promptSlotTipHoverInside(x, y) {
+    const targets = [promptSlotTipState.anchor, promptSlotTipState.element];
+    return targets.some((el) => {
+        const rect = el?.getBoundingClientRect?.();
+        if (!rect) return false;
+        return x >= rect.left - 3 && x <= rect.right + 3 && y >= rect.top - 3 && y <= rect.bottom + 3;
+    });
+}
+
+function onPromptSlotTipPointerMove(event) {
+    if (!promptSlotTipState.element?.classList.contains("is-visible")) return;
+    if (promptSlotTipHoverInside(event.clientX, event.clientY)) {
+        clearPromptSlotTipTimer();
+        return;
+    }
+    // 已经不在悬停区里了：只启一次倒计时，别让"一直在画布上划"把浮窗留在屏幕上。
+    if (!promptSlotTipState.hideTimer) scheduleHidePromptSlotTip();
+}
+
+function startPromptSlotTipHoverWatch() {
+    if (promptSlotTipState.watching) return;
+    promptSlotTipState.watching = true;
+    globalThis.document?.addEventListener?.("pointermove", onPromptSlotTipPointerMove, true);
+}
+
+function stopPromptSlotTipHoverWatch() {
+    if (!promptSlotTipState.watching) return;
+    promptSlotTipState.watching = false;
+    globalThis.document?.removeEventListener?.("pointermove", onPromptSlotTipPointerMove, true);
+}
+
+// 只有指针真的离开那两块矩形之后，这个计时器才会跑完。
+function scheduleHidePromptSlotTip() {
+    clearPromptSlotTipTimer();
+    promptSlotTipState.hideTimer = globalThis.setTimeout(() => {
+        promptSlotTipState.hideTimer = 0;
+        hidePromptSlotTip();
+    }, PROMPT_SLOT_TIP_HIDE_DELAY);
+}
+
+// 删除钮的常态 × 用 SVG 画：字符 "×" 的行高与基线让它视觉上偏右下，怎么调 line-height 都对不准中心。
+// viewBox 12×12、两条线 3→9 完全对称，flex 居中后就是几何正中。
+// 上膛后不再换图标，改成盖上一层"删除"文字标签（见 promptSlotTipRemoveLabel）。
+function promptSlotTipRemoveIcon() {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 12 12");
+    svg.setAttribute("width", "9");
+    svg.setAttribute("height", "9");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+    svg.classList.add("h3-prompt-slot-tip-remove-icon", "is-cross");
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", "M3 3 9 9M9 3 3 9");
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", "currentColor");
+    path.setAttribute("stroke-width", "1.5");
+    path.setAttribute("stroke-linecap", "round");
+    path.setAttribute("stroke-linejoin", "round");
+    svg.append(path);
+    return svg;
+}
+
+// 上膛态的文字标签：绝对定位挂在 15px 圆钮上，往左铺开、盖在名字框上方。
+// 关键是它不参与 row 的排版 —— 浮窗宽度是按「15px 删除格」算死的，
+// 按钮一变宽就会把整窗撑开，所以只能浮起来、不能占位。
+function promptSlotTipRemoveLabel() {
+    const label = document.createElement("span");
+    label.className = "h3-prompt-slot-tip-remove-label";
+    label.textContent = TEXT.slotRemoveLabel;
+    label.setAttribute("aria-hidden", "true");
+    return label;
+}
+
+// 按钮内容（× + 文字标签）常驻，两个状态都由 CSS 切换；只有被外部清空时才补回来。
+function ensurePromptSlotTipRemoveContent(button) {
+    if (!button || button.querySelector?.(".h3-prompt-slot-tip-remove-label")) return;
+    button.append(promptSlotTipRemoveIcon(), promptSlotTipRemoveLabel());
+}
+
+// 把按钮还原成"未上膛"状态（只显示 ×）。
+function resetPromptSlotTipRemove(tip) {
+    if (!tip) return;
+    if (tip.__h3RemoveTimer) {
+        globalThis.clearTimeout(tip.__h3RemoveTimer);
+        tip.__h3RemoveTimer = 0;
+    }
+    const button = tip.querySelector?.(".h3-prompt-slot-tip-remove");
+    if (!button) return;
+    button.dataset.h3Armed = "";
+    button.classList.remove("is-confirming");
+    ensurePromptSlotTipRemoveContent(button);
+    button.setAttribute("aria-label", TEXT.slotRemove);
+}
+
+// 第一下只"上膛"：按钮变红、左侧展开"删除"两字，再点一下才真的删（替代 confirm 弹窗）。
+function armPromptSlotTipRemove(tip, button, delay) {
+    button.dataset.h3Armed = "1";
+    button.classList.add("is-confirming");
+    button.setAttribute("aria-label", TEXT.slotRemoveConfirm);
+    if (tip.__h3RemoveTimer) globalThis.clearTimeout(tip.__h3RemoveTimer);
+    tip.__h3RemoveTimer = globalThis.setTimeout(() => {
+        tip.__h3RemoveTimer = 0;
+        resetPromptSlotTipRemove(tip);
+    }, delay ?? PROMPT_SLOT_TIP_CONFIRM_DELAY);
+}
+
+// 浮窗里一行：左边序号、中间名字（输入框）、右边删除钮。
+// 宽度不写死——按「序号 + 名字 + 删除」三段总宽算，整体跟着名字长度伸缩。
+function renderPromptSlotTipEditor(tip, options) {
+    const row = document.createElement("div");
+    row.className = "h3-prompt-slot-tip-row";
+    // 没有选项上方的 ghost 占位了：左侧序号本身就占住那一格，标题这才落在浮窗正中。
+    const seq = document.createElement("span");
+    seq.className = "h3-prompt-slot-tip-seq";
+    seq.textContent = String(options.index || 1);
+    seq.setAttribute("aria-hidden", "true");
+    row.append(seq);
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "h3-prompt-slot-tip-input";
+    input.maxLength = 40;
+    input.value = String(options.name || "");
+    input.placeholder = options.placeholder || TEXT.slotRenamePlaceholder;
+    input.setAttribute("aria-label", TEXT.slotRenamePlaceholder);
+    // 宽度写在浮窗外框上，输入框用 flex 吃掉剩余空间（min-width:0 才能被压缩出省略号）。
+    const applyWidth = () => {
+        tip.style.width = `${promptSlotTipWidth(input.value || input.placeholder, options)}px`;
+    };
+    applyWidth();
+    input.addEventListener("pointerdown", (event) => event.stopPropagation());
+    input.addEventListener("click", (event) => event.stopPropagation());
+    // 边打字边撑宽度（位置也跟着重算，箭头始终指着原按钮）。
+    input.addEventListener("input", () => {
+        applyWidth();
+        if (promptSlotTipState.anchor) {
+            positionPromptSlotTip(tip, promptSlotTipState.anchor, promptSlotTipHost(promptSlotTipState.anchor));
+        }
+    });
+    input.addEventListener("keydown", (event) => {
+        event.stopPropagation();
+        if (event.key === "Enter") {
+            event.preventDefault();
+            input.blur();
+        } else if (event.key === "Escape") {
+            event.preventDefault();
+            input.value = String(options.name || "");
+            input.dataset.h3Cancelled = "1";
+            input.blur();
+        }
+    });
+    input.addEventListener("blur", () => {
+        const cancelled = input.dataset.h3Cancelled === "1";
+        hidePromptSlotTip();
+        if (!cancelled) commitSlotName(options.node, input.value, options.slotId);
+    });
+
+    row.append(input);
+    // 只有一个槽时没有删除钮，序号格右边直接就是名字，宽度算式中也少一格。
+    if (options.removable) {
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "h3-prompt-slot-tip-remove";
+        remove.append(promptSlotTipRemoveIcon(), promptSlotTipRemoveLabel());
+        remove.dataset.h3Armed = "";
+        remove.setAttribute("aria-label", TEXT.slotRemove);
+        remove.addEventListener("pointerdown", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+        });
+        remove.addEventListener("click", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (remove.dataset.h3Armed === "1") {
+                resetPromptSlotTipRemove(tip);
+                hidePromptSlotTip();
+                removePromptSlot(options.node, options.slotId);
+                return;
+            }
+            armPromptSlotTipRemove(tip, remove);
+        });
+        row.append(remove);
+    }
+    tip.append(row);
+}
+
+// 定位：贴着按钮摆，箭头指着按钮中心；上方空间不够就翻到下面去（箭头跟着翻）。
+function positionPromptSlotTip(tip, anchor, host) {
+    if (!tip || !anchor?.isConnected) return;
+    // 先量尺寸再定位；隐藏态（visibility:hidden）布局仍然计算，所以不会闪一下再跳位。
+    const width = tip.offsetWidth;
+    const height = tip.offsetHeight;
+    const rect = anchor.getBoundingClientRect();
+    const half = width / 2;
+    const gap = PROMPT_SLOT_TIP_GAP;
+    let below = false;
+    let flush = false;
+    if (host) {
+        // 坐标换算回节点局部 px（rect 是含画布缩放的屏幕 px），浮窗才能跟节点同步缩放。
+        const hostRect = host.getBoundingClientRect();
+        const scale = host.offsetWidth > 0 && hostRect.width > 0 ? hostRect.width / host.offsetWidth : 1;
+        const safe = scale > 0.01 ? scale : 1;
+        const centerX = (rect.left - hostRect.left) / safe + rect.width / safe / 2;
+        const anchorTop = (rect.top - hostRect.top) / safe;
+        const hostWidth = host.offsetWidth;
+        // 左右夹在工具条范围内，靠边的槽位不会把浮窗顶出节点外（留一点越界余量，视觉更自然）。
+        const left = hostWidth > 0
+            ? Math.min(Math.max(centerX, half - 10), hostWidth - half + 10)
+            : centerX;
+        // 只往上摆：wrap 是 overflow:hidden + contain:paint，摆到按钮下方的部分会被直接裁掉。
+        // 节点太矮、上方塞不下时贴着顶边放，并把箭头收起来（不然箭头会悬在正文中间）。
+        const wrap = host.closest?.(".h3-prompt-editor-wrap");
+        let top = anchorTop - height - gap;
+        if (wrap) {
+            const wrapRect = wrap.getBoundingClientRect();
+            const headroom = (rect.top - wrapRect.top) / safe;
+            if (headroom < height + gap + 2) {
+                flush = true;
+                top = 1 - (hostRect.top - wrapRect.top) / safe; // 换成相对工具条的坐标
+            }
+        }
+        // 箭头指向按钮中心；浮窗被夹到边上时箭头跟着偏，但不会跑到圆角外面。
+        const tipLeft = left - half;
+        const arrowX = Math.min(
+            Math.max(centerX - tipLeft, PROMPT_SLOT_TIP_ARROW_INSET),
+            width - PROMPT_SLOT_TIP_ARROW_INSET,
+        );
+        tip.style.left = `${Math.round(tipLeft)}px`;
+        tip.style.top = `${Math.round(top)}px`;
+        tip.style.setProperty("--h3-tip-arrow-x", `${Math.round(arrowX)}px`);
+    } else {
+        const centerX = rect.left + rect.width / 2;
+        const viewport = globalThis.innerWidth || 0;
+        const left = viewport ? Math.max(half + 6, Math.min(viewport - half - 6, centerX)) : centerX;
+        const above = rect.top - height - 7;
+        below = above < 6;
+        const top = below ? rect.bottom + 7 : above;
+        const arrowX = Math.min(Math.max(centerX - (left - half), PROMPT_SLOT_TIP_ARROW_INSET), width - PROMPT_SLOT_TIP_ARROW_INSET);
+        tip.style.left = `${Math.round(left)}px`;
+        tip.style.top = `${Math.round(top)}px`;
+        tip.style.setProperty("--h3-tip-arrow-x", `${Math.round(arrowX)}px`);
+    }
+    tip.classList.toggle("is-below", below);
+    tip.classList.toggle("is-flush", flush);
+}
+
+function showPromptSlotTip(anchor, primary, secondary, options) {
+    if (!anchor?.isConnected) return;
+    const editable = Boolean(options?.editable);
+    const text = String(primary || "").trim();
+    if (!editable && !text) return;
+    // 正在这个浮窗里输入时，重复的 hover 不该重建内容（会把焦点和已输入的文字冲掉）。
+    if (promptSlotTipIsEditing()) {
+        promptSlotTipState.anchor = anchor;
+        promptSlotTipState.element?.classList.add("is-visible");
+        return;
+    }
+    const host = promptSlotTipHost(anchor);
+    const previous = promptSlotTipState.element;
+    const tip = promptSlotTipElement(host);
+    if (previous && previous !== tip) previous.classList.remove("is-visible");
+    // 同一按钮、同样内容且已经露脸时不重建：指针在浮窗和按钮之间来回移动会反复 hover，
+    // 重建会让宽度和位置轻微跳动（以前就是这样，看起来像"浮窗一直闪"）。
+    const kind = editable ? "edit" : "text";
+    const subText = String(secondary || "").trim();
+    const removable = Boolean(editable && options?.removable);
+    // 序号变了也要重建（删掉前面的槽后，同一个按钮的名字没变但序号变了）。
+    const slotIndex = String(editable ? (options?.index || 1) : "");
+    const reusable = promptSlotTipState.anchor === anchor
+        && tip.classList.contains("is-visible")
+        && tip.dataset.h3Kind === kind
+        && tip.dataset.h3Text === text
+        && tip.dataset.h3Sub === subText
+        && tip.dataset.h3Removable === (removable ? "1" : "")
+        && tip.dataset.h3Index === slotIndex
+        && tip.childElementCount > 0;
+    if (!reusable) {
+        resetPromptSlotTipRemove(tip);
+        tip.classList.toggle("is-interactive", editable);
+        tip.dataset.h3Kind = kind;
+        tip.dataset.h3Text = text;
+        tip.dataset.h3Sub = subText;
+        tip.dataset.h3Removable = removable ? "1" : "";
+        tip.dataset.h3Index = slotIndex;
+        tip.textContent = "";
+        if (editable) {
+            renderPromptSlotTipEditor(tip, options);
+        } else {
+            // 纯文本提示不按内容定宽，交给 CSS（清掉上一次编辑态留下的行内宽度）。
+            tip.style.width = "";
+            const main = document.createElement("span");
+            main.className = "h3-prompt-slot-tip-main";
+            main.textContent = text;
+            tip.append(main);
+            if (subText) {
+                const sub = document.createElement("span");
+                sub.className = "h3-prompt-slot-tip-sub";
+                sub.textContent = subText;
+                tip.append(sub);
+            }
+        }
+    }
+    promptSlotTipState.anchor = anchor;
+    promptSlotTipState.element = tip;
+    tip.classList.add("is-visible");
+    // 挂上可见 + 监听指针之后，尺寸才是最终值；量完再定位。
+    startPromptSlotTipHoverWatch();
+    positionPromptSlotTip(tip, anchor, host);
+}
+
+// 统一入口：永远带上 button 上存的 options，避免某条调用路径漏传 options 导致浮窗变成"纯文本"形态
+//（曾经就是删除角标的 pointerleave 漏传 options，同一个槽位出现两种浮窗）。
+function showPromptSlotTipFor(button) {
+    if (!button?.dataset) return;
+    showPromptSlotTip(button, button.dataset.tipPrimary, button.dataset.tipSecondary, button.__h3TipOptions);
+}
+
+function bindPromptSlotTip(button, primary, secondary, options) {
+    if (!button?.dataset) return;
+    // 文案存 dataset 而不是闭包，这样同一元素可以重复调用（名称按钮会复用），也不会累积监听器。
+    button.dataset.tipPrimary = String(primary || "");
+    button.dataset.tipSecondary = String(secondary || "");
+    // options 每次刷新（槽名会变），但监听器只绑一次。
+    button.__h3TipOptions = options || null;
+    if (button.__h3TipBound) return;
+    button.__h3TipBound = true;
+    button.addEventListener("pointerenter", () => {
+        clearPromptSlotTipTimer();
+        showPromptSlotTipFor(button);
+    });
+    button.addEventListener("pointerleave", scheduleHidePromptSlotTip);
+    button.addEventListener("pointerdown", hidePromptSlotTip);
+}
+
 function syncSlotNameButton(node) {
     const nameGroup = node?.__h3PromptSlotNameGroup;
     const slot = activeSlot(node);
@@ -5531,12 +5969,27 @@ function syncSlotNameButton(node) {
     label.className = "h3-prompt-slot-name-label";
     label.textContent = slotDisplayName(node, slot);
     nameGroup.append(label);
-    nameGroup.title = TEXT.slotRenameHint;
+    bindPromptSlotTip(nameGroup, label.textContent, "", {
+        editable: true,
+        node,
+        slotId: slot.id,
+        name: String(slot.name || ""),
+        placeholder: slotDisplayName(node, slot),
+        removable: (promptSlots(node) || []).length > 1,
+        index: Math.max(0, (promptSlots(node) || []).indexOf(slot)) + 1,
+    });
 }
 
-function commitSlotName(node, value) {
-    const slot = activeSlot(node);
-    if (slot) slot.name = String(value || "").trim().slice(0, 40);
+function commitSlotName(node, value, slotId) {
+    const slots = promptSlots(node) || [];
+    const target = slotId == null
+        ? activeSlot(node)
+        : slots.find((slot) => Number(slot?.id) === Number(slotId));
+    if (!target) return;
+    const next = String(value || "").trim().slice(0, 40);
+    // 名字没变就别重建工具条：重建会让当前 hover 的按钮被销毁，浮窗跟着闪断。
+    if (String(target.name || "") === next) return;
+    target.name = next;
     syncSlotNameButton(node);
     syncPromptSourceButton(node);
     app.graph?.change?.();
@@ -5586,14 +6039,25 @@ function syncPromptSourceButton(node) {
     const activeId = activeSlotId(node);
     const source = promptSourceMode(node);
     slotGroup.textContent = "";
+    hidePromptSlotTip();
     const activeSlotData = slots.find((slot) => Number(slot?.id) === activeId) || null;
     if (activeSlotData) {
         const nameGroup = document.createElement("button");
         nameGroup.type = "button";
         nameGroup.className = "h3-prompt-slot-name";
         const activeName = String(activeSlotData.name || "").trim();
-        nameGroup.textContent = activeName || `${TEXT.slotDefaultName}${slots.indexOf(activeSlotData) + 1}`;
-        nameGroup.title = TEXT.slotRenameHint;
+        const activeIndex = slots.indexOf(activeSlotData);
+        nameGroup.textContent = activeName || `${TEXT.slotDefaultName}${activeIndex + 1}`;
+        nameGroup.setAttribute("aria-label", `${nameGroup.textContent} \u00b7 ${TEXT.slotRenameHint}`);
+        bindPromptSlotTip(nameGroup, nameGroup.textContent, "", {
+            editable: true,
+            node,
+            slotId: activeSlotData.id,
+            name: activeName,
+            placeholder: nameGroup.textContent,
+            removable: slots.length > 1,
+            index: activeIndex + 1,
+        });
         node.__h3PromptSlotNameGroup = nameGroup;
         nameGroup.addEventListener("pointerdown", (event) => {
             event.preventDefault();
@@ -5615,8 +6079,20 @@ function syncPromptSourceButton(node) {
             + (!slotDocHasContent(slot, source) ? " is-empty" : "");
         button.dataset.slotId = String(slot?.id ?? "");
         const name = String(slot?.name || "").trim();
-        button.title = name || `${TEXT.slotDefaultName}${index + 1}`;
+        const defaultName = `${TEXT.slotDefaultName}${index + 1}`;
+        const tipPrimary = name || defaultName;
+        button.setAttribute("aria-label", tipPrimary);
         button.setAttribute("aria-pressed", active ? "true" : "false");
+        // 删除入口统一收到浮窗右上角：浮窗比按钮本身宽裕得多，也不再有角标压数字的问题。
+        bindPromptSlotTip(button, tipPrimary, "", {
+            editable: true,
+            node,
+            slotId: slot?.id,
+            name,
+            placeholder: defaultName,
+            removable: slots.length > 1,
+            index: index + 1,
+        });
         const label = document.createElement("span");
         label.className = "h3-prompt-slot-segment-label";
         label.textContent = String(index + 1);
@@ -5630,24 +6106,6 @@ function syncPromptSourceButton(node) {
             event.stopPropagation();
             if (!active) togglePromptSlot(node, Number(slot?.id));
         });
-        if (slots.length > 1) {
-            const close = document.createElement("span");
-            close.className = "h3-prompt-slot-close";
-            close.textContent = "\u00d7";
-            close.title = TEXT.slotRemove;
-            close.setAttribute("role", "button");
-            close.setAttribute("aria-label", TEXT.slotRemove);
-            close.addEventListener("pointerdown", (event) => {
-                event.preventDefault();
-                event.stopPropagation();
-            });
-            close.addEventListener("click", (event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                removePromptSlot(node, Number(slot?.id));
-            });
-            button.append(close);
-        }
         slotGroup.append(button);
     });
     const canAdd = slots.length < MAX_PROMPT_SLOTS;
@@ -5655,8 +6113,10 @@ function syncPromptSourceButton(node) {
     addButton.type = "button";
     addButton.className = "h3-prompt-slot-add" + (canAdd ? "" : " is-full");
     addButton.textContent = "+";
-    addButton.title = canAdd ? TEXT.slotAdd : TEXT.slotAddFull;
-    addButton.setAttribute("aria-label", addButton.title);
+    const addTip = canAdd ? TEXT.slotAdd : TEXT.slotAddFull;
+    addButton.setAttribute("aria-label", addTip);
+    // 满额时也只用一行文案，避免同一个浮窗出现"标题 + 副标题"的第二种长相。
+    bindPromptSlotTip(addButton, canAdd ? addTip : `${addTip} (${slots.length}/${MAX_PROMPT_SLOTS})`, "");
     addButton.addEventListener("pointerdown", (event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -5678,7 +6138,7 @@ function syncPromptSourceButton(node) {
             + (active ? " is-active" : "")
             + (empty ? " is-empty" : "");
         button.textContent = sourceKey === PROMPT_SOURCE_ORIGINAL ? TEXT.promptSourceOriginal : TEXT.promptSourceOptimized;
-        if (empty) button.title = TEXT.promptSourceEmptyHint;
+        if (empty) bindPromptSlotTip(button, TEXT.promptSourceEmptyHint, "");
         button.setAttribute("aria-pressed", active ? "true" : "false");
         button.addEventListener("pointerdown", (event) => {
             event.preventDefault();
@@ -7190,6 +7650,13 @@ function ensurePromptEditor(node) {
     slotSwitch.className = "h3-prompt-slot-switch";
     slotSwitch.setAttribute("role", "group");
     slotSwitch.setAttribute("aria-label", "Prompt slots");
+    // 槽位溢出时滚轮横滚，同时阻止事件穿透到画布触发缩放。
+    slotSwitch.addEventListener("wheel", (event) => {
+        if (slotSwitch.scrollWidth <= slotSwitch.clientWidth) return;
+        event.preventDefault();
+        event.stopPropagation();
+        slotSwitch.scrollLeft += event.deltaY || event.deltaX || 0;
+    }, { passive: false });
     const sourceSwitch = document.createElement("div");
     sourceSwitch.className = "h3-prompt-source-switch";
     sourceSwitch.setAttribute("role", "group");
@@ -9706,56 +10173,167 @@ function install() {
       }
       @keyframes h3-prompt-status-spin { to { transform: rotate(360deg); } }
       .h3-prompt-editor-tools {
-        position: absolute; right: 14px; bottom: 4px; z-index: 3; display: flex; align-items: center; gap: 3px; pointer-events: auto;
+        position: absolute; right: 14px; left: 8px; bottom: 4px; z-index: 3; display: flex; align-items: center;
+        justify-content: flex-end; gap: 3px; pointer-events: none;
       }
+      /* 容器铺满底部一行，但不拦截事件（否则会挡住编辑器底部的点击），只有子控件可交互。
+         浮窗默认不吃事件；带 is-interactive 的（改名输入框）才放开。 */
+      .h3-prompt-editor-tools > * { pointer-events: auto; }
+      .h3-prompt-editor-tools > .h3-prompt-slot-tip:not(.is-interactive) { pointer-events: none; }
       .h3-prompt-slot-switch, .h3-prompt-source-switch {
         display: inline-flex; align-items: center; padding: 1px; border: 1px solid rgba(255,255,255,.12); border-radius: 5px;
         background: rgba(14,16,20,.75); box-shadow: 0 1px 3px rgba(0,0,0,.32); user-select: none;
       }
+      /* 槽位上限 16，多到超出节点宽度时横向滚动兜住。
+         内边距只留 1px：删除入口已经移到浮窗右上角，不再需要给按钮内的角标留裁剪余量，
+         槽位组和旁边「原文/优化后」组才是等高的一条。 */
+      .h3-prompt-slot-switch {
+        max-width: 100%; min-width: 0; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain;
+        padding: 1px; scrollbar-width: none; -ms-overflow-style: none;
+      }
+      .h3-prompt-slot-switch::-webkit-scrollbar { display: none; }
       .h3-prompt-slot-segment, .h3-prompt-slot-add, .h3-prompt-source-segment {
         appearance: none; display: inline-flex; align-items: center; justify-content: center; position: relative;
-        min-width: 15px; height: 15px; padding: 0 4px; margin: 0; border: 1px solid transparent; border-radius: 4px; outline: none;
+        min-width: 17px; height: 17px; padding: 1.5px 4px 0; margin: 0; border: 1px solid transparent; border-radius: 4px; outline: none;
+        box-sizing: border-box; /* 17px 含边框；顶 1.5 底 0 → 8.5px 字的行盒中心 9.25，比盒中心低 0.25px（2px 偏低、对称 1px 偏高、1px 略高，再收 0.5） */
         background: transparent; color: rgba(255,255,255,.92); opacity: .5; cursor: pointer; user-select: none;
-        font: 600 8px/1 system-ui, "Segoe UI", sans-serif; letter-spacing: 0;
-        transition: opacity .12s ease, background-color .12s ease, border-color .12s ease;
+        font: 600 8.5px/1 system-ui, "Segoe UI", sans-serif; letter-spacing: 0;
+        transition: opacity .12s ease, background-color .12s ease, border-color .12s ease, color .12s ease;
       }
       .h3-prompt-slot-segment:hover, .h3-prompt-slot-add:hover, .h3-prompt-source-segment:hover,
-      .h3-prompt-slot-segment:focus-visible, .h3-prompt-slot-add:focus-visible, .h3-prompt-source-segment:focus-visible { opacity: .78; }
+      .h3-prompt-slot-segment:focus-visible, .h3-prompt-slot-add:focus-visible, .h3-prompt-source-segment:focus-visible {
+        opacity: 1; color: #fff; background: rgba(255,255,255,.085); border-color: rgba(255,255,255,.21);
+      }
       .h3-prompt-slot-segment.is-active, .h3-prompt-source-segment.is-active {
         opacity: 1; background: rgba(0,226,187,.3); border-color: rgba(0,226,187,.3);
         -webkit-backdrop-filter: blur(1px); backdrop-filter: blur(1px);
       }
-      .h3-prompt-slot-segment.is-empty:not(.is-active), .h3-prompt-source-segment.is-empty:not(.is-active) { opacity: .4; }
-      .h3-prompt-slot-segment-label { line-height: 1; }
-      .h3-prompt-slot-close {
-        position: absolute; top: -4px; right: -4px; display: none; align-items: center; justify-content: center;
-        width: 9px; height: 9px; border-radius: 50%; background: rgba(90,20,20,.92); color: rgba(255,255,255,.92);
-        font: 600 7px/1 system-ui, "Segoe UI", sans-serif; cursor: pointer; user-select: none;
+      .h3-prompt-slot-segment.is-active:hover, .h3-prompt-source-segment.is-active:hover,
+      .h3-prompt-slot-segment.is-active:focus-visible, .h3-prompt-source-segment.is-active:focus-visible {
+        background: rgba(0,226,187,.37); border-color: rgba(0,226,187,.46);
       }
-      .h3-prompt-slot-segment:hover .h3-prompt-slot-close { display: inline-flex; }
-      .h3-prompt-slot-add { min-width: 12px; padding: 0 3px; }
+      .h3-prompt-slot-segment.is-empty:not(.is-active), .h3-prompt-source-segment.is-empty:not(.is-active) { opacity: .4; }
+      .h3-prompt-slot-segment.is-empty:hover, .h3-prompt-source-segment.is-empty:hover { opacity: .76; }
+      .h3-prompt-slot-segment-label { line-height: 1; }
+      .h3-prompt-slot-add { min-width: 15px; padding: 1.5px 3px 0; }
       .h3-prompt-slot-add.is-full { opacity: .22; cursor: not-allowed; }
       .h3-prompt-slot-name {
         appearance: none; display: inline-flex; align-items: center; justify-content: center; position: relative;
-        min-width: 24px; max-width: 96px; height: 15px; padding: 0 5px; margin-right: 1px;
+        min-width: 25px; max-width: 88px; height: 17px; padding: 1.5px 5px 0; margin-right: 1px; box-sizing: border-box;
         border: 1px solid rgba(0,226,187,.22); border-radius: 4px; outline: none;
         background: rgba(0,226,187,.08); color: rgba(255,255,255,.78); opacity: .68; cursor: pointer; user-select: none;
-        font: 600 8px/1 system-ui, "Segoe UI", sans-serif; letter-spacing: 0;
-        transition: opacity .12s ease, border-color .12s ease, color .12s ease;
+        font: 600 8.5px/1 system-ui, "Segoe UI", sans-serif; letter-spacing: 0;
+        transition: opacity .12s ease, border-color .12s ease, color .12s ease, background-color .12s ease;
       }
-      .h3-prompt-slot-name:hover, .h3-prompt-slot-name:focus-visible { opacity: .9; border-color: rgba(0,226,187,.3); }
-      .h3-prompt-slot-name.is-editing { min-width: 60px; }
+      .h3-prompt-slot-name:hover, .h3-prompt-slot-name:focus-visible {
+        opacity: 1; color: rgba(255,255,255,.94); border-color: rgba(0,226,187,.36); background: rgba(0,226,187,.11);
+      }
+      .h3-prompt-slot-name.is-editing { min-width: 56px; }
       .h3-prompt-slot-name-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1; }
       .h3-prompt-slot-name-input {
-        width: 70px; height: 13px; padding: 0 2px; border: 0; border-radius: 3px; outline: none;
+        width: 66px; height: 14px; padding: 1.5px 2px 0; border: 0; border-radius: 3px; outline: none; box-sizing: border-box;
         background: rgba(255,255,255,.08); color: rgba(255,255,255,.95);
-        font: 600 8px/1 system-ui, "Segoe UI", sans-serif; letter-spacing: 0;
+        font: 600 8.5px/1 system-ui, "Segoe UI", sans-serif; letter-spacing: 0;
       }
+      /* 槽位 hover 浮窗：替代原生 title 提示。挂在 .h3-prompt-editor-tools 内做绝对定位，
+         和删除角标同一层级 —— 随节点一起被画布缩放，字号观感与按钮一致。
+         挂槽位组内会被它的 overflow 裁掉；挂 wrap 外则会脱离节点缩放。
+         ::after 是旋转 45° 的小方块，做成指向按钮的小三角。 */
+      .h3-prompt-slot-tip {
+        position: absolute; left: -9999px; top: -9999px; z-index: 5;
+        display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px;
+        max-width: 220px; padding: 4px 7px; box-sizing: border-box;
+        border: 1px solid rgba(255,255,255,.16); border-radius: 6px;
+        background: rgba(28,30,36,.98); box-shadow: 0 8px 20px rgba(0,0,0,.55);
+        color: rgba(255,255,255,.95); opacity: 0; visibility: hidden; pointer-events: none;
+        font: 600 11px/1.3 system-ui, "Segoe UI", sans-serif; letter-spacing: 0; white-space: nowrap;
+        transition: opacity .1s ease;
+      }
+      .h3-prompt-slot-tip::after {
+        content: ""; position: absolute; left: var(--h3-tip-arrow-x, 50%); bottom: -4px;
+        width: 7px; height: 7px; margin-left: -3.5px; box-sizing: border-box; transform: rotate(45deg);
+        background: rgba(28,30,36,.98);
+        border-right: 1px solid rgba(255,255,255,.16); border-bottom: 1px solid rgba(255,255,255,.16);
+        border-bottom-right-radius: 2px;
+      }
+      /* 上方放不下、翻到按钮下面时，箭头反过来朝上。 */
+      .h3-prompt-slot-tip.is-below::after {
+        bottom: auto; top: -4px; border-right: 0; border-bottom: 0;
+        border-left: 1px solid rgba(255,255,255,.16); border-top: 1px solid rgba(255,255,255,.16);
+        border-radius: 2px 0 0 0;
+      }
+      /* 贴顶摆放（节点太矮）时没有缝可以放箭头，直接收起来。 */
+      .h3-prompt-slot-tip.is-flush::after { display: none; }
+      /* 找不到工具条时（理论上不会发生）退回视口定位。 */
+      .h3-prompt-slot-tip.is-fixed { position: fixed; z-index: 10086; }
+      .h3-prompt-slot-tip.is-visible { opacity: 1; visibility: visible; }
+      .h3-prompt-slot-tip-main { max-width: 204px; overflow: hidden; text-overflow: ellipsis; text-align: center; }
+      .h3-prompt-slot-tip-sub { max-width: 204px; overflow: hidden; text-overflow: ellipsis; text-align: center; color: rgba(255,255,255,.55); font-size: 10px; font-weight: 500; }
+      /* 可交互浮窗：标题居中，宽度由 JS 按名字长度算好塞进来，点一下就能改。
+         pointer-events 必须在这里再写一次 auto —— 上面 .h3-prompt-editor-tools > * 的 auto
+         和下面 .h3-prompt-slot-tip 自己的 none 特异性相同、后者靠后，光靠父级规则浮窗永远收不到指针。 */
+      .h3-prompt-slot-tip.is-interactive { cursor: text; pointer-events: auto; }
+      /* 一行三段：[序号 15px][名字 flex][删除 15px]，左右对称所以名字正好居中。
+         整块浮窗的宽度由 JS 按三段总宽算好塞到 .h3-prompt-slot-tip 上，跟着名字长度伸缩。 */
+      .h3-prompt-slot-tip-row { display: flex; align-items: center; gap: 4px; width: 100%; }
+      .h3-prompt-slot-tip-seq {
+        flex: 0 0 15px; width: 15px; text-align: center; user-select: none; pointer-events: none;
+        color: rgba(255,255,255,.42); font: 500 9px/1 system-ui, "Segoe UI", sans-serif; letter-spacing: 0;
+      }
+      .h3-prompt-slot-tip-remove {
+        appearance: none; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 15px;
+        position: relative; z-index: 1;
+        width: 15px; height: 15px; padding: 0; margin: 0; border: 0; border-radius: 50%; outline: none;
+        background: rgba(255,255,255,.07); color: rgba(255,255,255,.6); cursor: pointer; user-select: none;
+        line-height: 0;
+        transition: background-color .12s ease, color .12s ease, box-shadow .12s ease, transform .12s ease;
+      }
+      /* × 是 SVG（两条 45° 对称线），居中由几何保证，不受字体基线与行高影响。
+         上膛后 × 隐去，由绝对定位的"删除"标签接管视觉。 */
+      .h3-prompt-slot-tip-remove-icon { display: none; flex: 0 0 auto; pointer-events: none; }
+      .h3-prompt-slot-tip-remove:not(.is-confirming) .h3-prompt-slot-tip-remove-icon.is-cross { display: block; }
+      .h3-prompt-slot-tip-remove:hover { background: rgba(214,52,52,.92); color: #fff; }
+      /* 上膛态的"删除"标签：绝对定位贴住按钮右缘、向左长出去，盖在名字框上层。
+         它不占 row 的位置 —— 浮窗宽度是按 15px 删除格算死的，标签若参与排版会把整窗撑开。 */
+      /* 文字位置：和工具条按钮同一条光学线 —— 顶 1px、底 0，行盒中心比几何中心低 0.5px。
+         2px 会压到 9.5px（偏低）、上下对称 1px 会到 8.5px（偏高），1/0 正好取中。 */
+      .h3-prompt-slot-tip-remove-label {
+        display: none; position: absolute; right: 0; top: 50%; z-index: 2;
+        height: 17px; padding: 1px 7px 0; box-sizing: border-box;
+        align-items: center; justify-content: center; border-radius: 9px;
+        background: #e03434; color: #fff;
+        box-shadow: 0 0 0 2px rgba(224,52,52,.28), 0 3px 10px rgba(0,0,0,.5);
+        font: 600 9px/1 system-ui, "Segoe UI", sans-serif; letter-spacing: 0; white-space: nowrap;
+        transform: translateY(-50%);
+      }
+      /* 标签是按钮的子节点，点它就等于点按钮 —— 第二下点在"删除"两字上也能删。 */
+      .h3-prompt-slot-tip-remove.is-confirming .h3-prompt-slot-tip-remove-label { display: inline-flex; }
+      /* 第一下"上膛"：留一块红底当锚点（被标签完全盖住，防边缘露缝）+ 从按钮位置弹开。 */
+      .h3-prompt-slot-tip-remove.is-confirming {
+        background: #e03434; color: #fff;
+        box-shadow: none; transform: none;
+        animation: h3-tip-remove-armed .22s ease;
+      }
+      @keyframes h3-tip-remove-armed {
+        0% { transform: scale(.86); }
+        60% { transform: scale(1.05); }
+        100% { transform: scale(1); }
+      }
+      .h3-prompt-slot-tip-input {
+        flex: 1 1 0; min-width: 0; width: auto; height: 17px; padding: 0 3px; box-sizing: border-box;
+        border: 1px solid transparent; border-radius: 4px; outline: none;
+        background: transparent; color: rgba(255,255,255,.96); text-align: center; text-overflow: ellipsis;
+        font: 600 11px/1 system-ui, "Segoe UI", sans-serif; letter-spacing: 0;
+        transition: background-color .12s ease, border-color .12s ease;
+      }
+      .h3-prompt-slot-tip-input::placeholder { color: rgba(255,255,255,.45); font-weight: 500; }
+      .h3-prompt-slot-tip-input:hover { background: rgba(255,255,255,.07); border-color: rgba(255,255,255,.14); }
+      .h3-prompt-slot-tip-input:focus { background: rgba(255,255,255,.1); border-color: rgba(0,226,187,.5); cursor: text; }
       .h3-prompt-editor-tool {
-        appearance: none; display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 18px; padding: 0;
+        appearance: none; display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 17px; padding: 1.5px 0 0; box-sizing: border-box;
         border: 1px solid transparent; border-radius: 4px; outline: none; background: transparent; box-shadow: none;
         color: var(--h3-native-widget-text, rgba(255,255,255,.78)); opacity: .34; cursor: pointer; user-select: none;
-        font: 600 9px/1 Consolas, "Courier New", monospace; letter-spacing: -.4px; transition: opacity .12s ease, background-color .12s ease, border-color .12s ease, color .12s ease;
+        font: 600 8.5px/1 Consolas, "Courier New", monospace; letter-spacing: -.4px; transition: opacity .12s ease, background-color .12s ease, border-color .12s ease, color .12s ease;
       }
       .h3-prompt-editor-tool:hover, .h3-prompt-editor-tool:focus-visible {
         opacity: .62; background: rgba(255,255,255,.045); border-color: rgba(255,255,255,.1);
