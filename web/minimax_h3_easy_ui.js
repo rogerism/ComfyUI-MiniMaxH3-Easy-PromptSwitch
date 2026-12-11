@@ -16,6 +16,7 @@ const MEDIA_BRIDGE_CLASS = "MiniMaxH3EasyMediaBridge";
 const MEDIA_SPLITTER_CLASS = "MiniMaxH3EasyMediaSplitter";
 const SEGMENT_RENDER_CLASS = "MiniMaxH3EasySegmentRender";
 const SEGMENT_REFINE_CLASS = "MiniMaxH3EasySegmentRefine";
+const SEGMENT_REFINE_2D_CLASS = "MiniMaxH3EasySegmentRefine2D";
 const SEGMENT_SAMPLE_SETUP_CLASS = "MiniMaxH3EasySegmentSampleSetup";
 const SEGMENT_STEP_CLASS = "MiniMaxH3EasySegmentStep";
 const SEGMENT_COLLECT_CLASS = "MiniMaxH3EasySegmentCollect";
@@ -280,6 +281,7 @@ const TEXT = {
     segmentSeeds: ZH_BROWSER ? "\u5206\u6bb5 Seed\uff08\u53ef\u9009\uff09" : "Segment seeds (optional)",
     segmentRenderTitle: ZH_BROWSER ? "MiniMax H3 Easy \u5206\u6bb5\u91c7\u6837" : "MiniMax H3 Easy Segment Sample",
     segmentRefineTitle: ZH_BROWSER ? "MiniMax H3 Easy \u5206\u6bb5\u4e8c\u91c7" : "MiniMax H3 Easy Segment Refine",
+    segmentRefine2DTitle: ZH_BROWSER ? "MiniMax H3 Easy \u5206\u6bb5\u4e8c\u91c7\uff082D\uff09" : "MiniMax H3 Easy Segment Refine (2D)",
     segmentSampleSetupTitle: ZH_BROWSER ? "MiniMax H3 Easy \u91c7\u6837\u8bbe\u7f6e" : "MiniMax H3 Easy Sample Setup",
     segmentSampleSetupPort: ZH_BROWSER ? "\u91c7\u6837\u8bbe\u7f6e" : "Sample Setup",
     segmentStepTitle: ZH_BROWSER ? "MiniMax H3 Easy \u5206\u6bb5\u6b65\u9aa4" : "MiniMax H3 Easy Segment Step",
@@ -301,6 +303,10 @@ const TEXT = {
     tileHeight: ZH_BROWSER ? "Tile \u9ad8\u5ea6" : "Tile height",
     tileOverlap: ZH_BROWSER ? "Tile \u91cd\u53e0\u533a" : "Tile overlap",
     tileFade: ZH_BROWSER ? "Tile \u63a5\u7f1d\u6e10\u53d8" : "Tile seam fade",
+    latentUpscaleSizing: ZH_BROWSER ? "\u4e0a\u91c7\u6837\u5c3a\u5bf8\u65b9\u5f0f" : "Upscale sizing",
+    latentUpscaleMegapixels: ZH_BROWSER ? "\u76ee\u6807\u50cf\u7d20\u91cf\uff08MP\uff09" : "Target megapixels",
+    latentUpscaleSharpness: ZH_BROWSER ? "\u9510\u5ea6\u6863\u4f4d" : "Sharpness",
+    latentUpscaleChunkFrames: ZH_BROWSER ? "\u5206\u5757\u5e27\u6570\uff080=\u5173\uff09" : "Chunk frames (0 = off)",
 };
 const OPTION_DEFS = {
     mode: {
@@ -335,6 +341,13 @@ const OPTION_DEFS = {
     refine_mode: {
         pixel_resize: "Pixel Resize",
         latent_upscale: "Latent Upscale",
+    },
+    // Sizing selector for the external 2D upscaler. Values are the exact
+    // display strings that node dispatches on, so no alias table is needed.
+    latent_upscale_sizing: {
+        "scale by multiplier": ZH_BROWSER ? "\u6309\u500d\u6570\u653e\u5927" : "Scale by multiplier",
+        "target dimensions": ZH_BROWSER ? "\u6307\u5b9a\u5bbd\u9ad8" : "Target dimensions",
+        "megapixels": ZH_BROWSER ? "\u6309\u50cf\u7d20\u91cf" : "Megapixels",
     },
     continuity_mode: {
         [CONTINUITY_LATENT]: "Motion Context",
@@ -595,6 +608,20 @@ function isSelectedVideoContextSegmented(node) {
 
 function isSegmentRefineNode(node) {
     return nodeMatchesClass(node, SEGMENT_REFINE_CLASS, TEXT.segmentRefineTitle, "__h3SegmentRefineInstalled");
+}
+
+function isSegmentRefine2DNode(node) {
+    return nodeMatchesClass(
+        node,
+        SEGMENT_REFINE_2D_CLASS,
+        TEXT.segmentRefine2DTitle,
+        "__h3SegmentRefine2DInstalled",
+    );
+}
+
+/** True for either segment second-pass node (3D bundled or external 2D). */
+function isAnySegmentRefineNode(node) {
+    return isSegmentRefineNode(node) || isSegmentRefine2DNode(node);
 }
 
 function isSegmentSampleSetupNode(node) {
@@ -1121,6 +1148,35 @@ function localizeNodeInstance(node) {
         }
         return;
     }
+    if (isSegmentRefine2DNode(node)) {
+        node.title = TEXT.segmentRefine2DTitle;
+        const widgetLabels = {
+            refine_mode: TEXT.refineMode,
+            refine_execution: TEXT.refineExecution,
+            tile_width: TEXT.tileWidth,
+            tile_height: TEXT.tileHeight,
+            tile_overlap: TEXT.tileOverlap,
+            tile_fade: TEXT.tileFade,
+            segment_seeds: TEXT.segmentSeeds,
+            latent_upscale_sizing: TEXT.latentUpscaleSizing,
+            latent_upscale_megapixels: TEXT.latentUpscaleMegapixels,
+            latent_upscale_sharpness: TEXT.latentUpscaleSharpness,
+            latent_upscale_chunk_frames: TEXT.latentUpscaleChunkFrames,
+        };
+        for (const widget of node.widgets || []) {
+            if (widgetLabels[widget.name]) widget.label = widgetLabels[widget.name];
+            localizeComboWidget(widget, node);
+        }
+        const inputLabels = { h3_context: TEXT.outputContext, segments: TEXT.segmentResult, model: TEXT.outputModel };
+        for (const input of node.inputs || []) {
+            if (inputLabels[input.name]) setLocalizedSlotLabel(input, inputLabels[input.name]);
+        }
+        const outputLabels = { refined_segments: TEXT.segmentResult };
+        for (const output of node.outputs || []) {
+            if (outputLabels[output.name]) setLocalizedSlotLabel(output, outputLabels[output.name]);
+        }
+        return;
+    }
     if (nodeMatchesClass(node, SEGMENT_REFINE_CLASS, TEXT.segmentRefineTitle, "__h3SegmentRefineInstalled")) {
         node.title = TEXT.segmentRefineTitle;
         const widgetLabels = {
@@ -1200,7 +1256,7 @@ function localizeNodeDefinition(nodeData) {
         nodeData.category = TEXT.category;
         return;
     }
-    if (!nodeData || ![NODE_CLASS, CONTEXT_SEGMENTS_CLASS, SELECTED_VIDEO_CONTEXT_CLASS, LOADER_CLASS, ADAPTER_CLASS, MEDIA_LOADER_CLASS, MEDIA_BRIDGE_CLASS, MEDIA_SPLITTER_CLASS, OUTPUT_CLASS, EASY_SAMPLER_CLASS, SELFLIFT_STRATEGY_CLASS, SEGMENT_RENDER_CLASS, SEGMENT_SAMPLE_SETUP_CLASS, SEGMENT_STEP_CLASS, SEGMENT_COLLECT_CLASS, SEGMENT_REFINE_CLASS, SEGMENT_DECODE_CLASS].includes(nodeData.name)) return;
+    if (!nodeData || ![NODE_CLASS, CONTEXT_SEGMENTS_CLASS, SELECTED_VIDEO_CONTEXT_CLASS, LOADER_CLASS, ADAPTER_CLASS, MEDIA_LOADER_CLASS, MEDIA_BRIDGE_CLASS, MEDIA_SPLITTER_CLASS, OUTPUT_CLASS, EASY_SAMPLER_CLASS, SELFLIFT_STRATEGY_CLASS, SEGMENT_RENDER_CLASS, SEGMENT_SAMPLE_SETUP_CLASS, SEGMENT_STEP_CLASS, SEGMENT_COLLECT_CLASS, SEGMENT_REFINE_CLASS, SEGMENT_REFINE_2D_CLASS, SEGMENT_DECODE_CLASS].includes(nodeData.name)) return;
     nodeData.display_name = nodeData.name === LOADER_CLASS
         ? TEXT.loaderTitle
         : nodeData.name === ADAPTER_CLASS
@@ -1227,6 +1283,8 @@ function localizeNodeDefinition(nodeData) {
              ? TEXT.segmentCollectTitle
              : nodeData.name === SEGMENT_REFINE_CLASS
             ? TEXT.segmentRefineTitle
+            : nodeData.name === SEGMENT_REFINE_2D_CLASS
+            ? TEXT.segmentRefine2DTitle
             : nodeData.name === SEGMENT_DECODE_CLASS
             ? TEXT.segmentDecodeTitle
             : nodeData.name === CONTEXT_SEGMENTS_CLASS
@@ -2823,7 +2881,7 @@ function patchGraphToPrompt() {
             // Segment Refine has its own inputs and is intentionally excluded
             // from the main/context media patch above. Its localized combo
             // labels still need to be converted back to backend enum values.
-            if (isSegmentRefineNode(node)) {
+            if (isAnySegmentRefineNode(node)) {
                 const promptNode = output[String(node.id)];
                 if (!promptNode) continue;
                 promptNode.inputs ||= {};
@@ -2837,6 +2895,14 @@ function patchGraphToPrompt() {
                     promptNode.inputs.refine_execution = canonicalOption(
                         "refine_execution",
                         getWidgetValue(node, "refine_execution", "whole_segment"),
+                    );
+                }
+                // The 2D node's sizing combo holds a localized label; its
+                // backend dispatches on the English display string.
+                if (isSegmentRefine2DNode(node) && !Array.isArray(promptNode.inputs.latent_upscale_sizing)) {
+                    promptNode.inputs.latent_upscale_sizing = canonicalOption(
+                        "latent_upscale_sizing",
+                        getWidgetValue(node, "latent_upscale_sizing", "scale by multiplier"),
                     );
                 }
                 continue;
@@ -5357,19 +5423,35 @@ function syncModeWidgets(node, { adjustHeight = true } = {}) {
 }
 
 function syncSegmentRefineWidgets(node, { adjustHeight = true } = {}) {
-    if (!isSegmentRefineNode(node)) return false;
+    if (!isAnySegmentRefineNode(node)) return false;
     // Combo widgets expose their localized display label as .value. Convert
     // it back to the stable enum before deciding which parameter rows to show.
     const refineMode = canonicalOption("refine_mode", getWidgetValue(node, "refine_mode", "pixel_resize"));
     const refineExecution = canonicalOption("refine_execution", getWidgetValue(node, "refine_execution", "whole_segment"));
     const tiled = refineExecution === "tiled_low_vram";
+    const latent = refineMode === "latent_upscale";
+    // The 2D node adds a sizing selector; the 3D one is multiplier-only and has
+    // no such widget, so the lookup simply yields nothing there.
+    const sizing = canonicalOption(
+        "latent_upscale_sizing",
+        getWidgetValue(node, "latent_upscale_sizing", "scale by multiplier"),
+    );
+    const wantsScale = latent && sizing === "scale by multiplier";
+    const wantsMegapixels = latent && sizing === "megapixels";
+    // "Target dimensions" reuses the same pixel-space width/height rows as
+    // pixel resize; both align identically inside the upscaler.
+    const wantsTargetSize = refineMode === "pixel_resize" || (latent && sizing === "target dimensions");
     const changed = [
-        setConditionalWidgetVisible(node, getWidget(node, "target_width"), refineMode === "pixel_resize", { adjustHeight }),
-        setConditionalWidgetVisible(node, getWidget(node, "target_height"), refineMode === "pixel_resize", { adjustHeight }),
-        setConditionalWidgetVisible(node, getWidget(node, "latent_upscale_model"), refineMode === "latent_upscale", { adjustHeight }),
-        setConditionalWidgetVisible(node, getWidget(node, "latent_upscale_scale"), refineMode === "latent_upscale", { adjustHeight }),
-        setConditionalWidgetVisible(node, getWidget(node, "latent_upscale_device"), refineMode === "latent_upscale", { adjustHeight }),
-        setConditionalWidgetVisible(node, getWidget(node, "latent_upscale_precision"), refineMode === "latent_upscale", { adjustHeight }),
+        setConditionalWidgetVisible(node, getWidget(node, "target_width"), wantsTargetSize, { adjustHeight }),
+        setConditionalWidgetVisible(node, getWidget(node, "target_height"), wantsTargetSize, { adjustHeight }),
+        setConditionalWidgetVisible(node, getWidget(node, "latent_upscale_model"), latent, { adjustHeight }),
+        setConditionalWidgetVisible(node, getWidget(node, "latent_upscale_scale"), wantsScale, { adjustHeight }),
+        setConditionalWidgetVisible(node, getWidget(node, "latent_upscale_sizing"), latent, { adjustHeight }),
+        setConditionalWidgetVisible(node, getWidget(node, "latent_upscale_megapixels"), wantsMegapixels, { adjustHeight }),
+        setConditionalWidgetVisible(node, getWidget(node, "latent_upscale_sharpness"), latent, { adjustHeight }),
+        setConditionalWidgetVisible(node, getWidget(node, "latent_upscale_chunk_frames"), latent, { adjustHeight }),
+        setConditionalWidgetVisible(node, getWidget(node, "latent_upscale_device"), latent, { adjustHeight }),
+        setConditionalWidgetVisible(node, getWidget(node, "latent_upscale_precision"), latent, { adjustHeight }),
         setConditionalWidgetVisible(node, getWidget(node, "tile_width"), tiled, { adjustHeight }),
         setConditionalWidgetVisible(node, getWidget(node, "tile_height"), tiled, { adjustHeight }),
         setConditionalWidgetVisible(node, getWidget(node, "tile_overlap"), tiled, { adjustHeight }),
@@ -8908,8 +8990,11 @@ function installOutputNode(nodeType, nodeData) {
 }
 
 function installSegmentRefineNode(nodeType, nodeData) {
-    if (nodeData?.name !== SEGMENT_REFINE_CLASS) return;
-    const installedMarker = "__h3SegmentRefineInstalled";
+    // Both second-pass nodes share the same widget wiring; only the option set
+    // and the upscaler network differ, so one installer serves both.
+    const is2D = nodeData?.name === SEGMENT_REFINE_2D_CLASS;
+    if (!is2D && nodeData?.name !== SEGMENT_REFINE_CLASS) return;
+    const installedMarker = is2D ? "__h3SegmentRefine2DInstalled" : "__h3SegmentRefineInstalled";
     if (nodeType.prototype[installedMarker]) return;
     nodeType.prototype[installedMarker] = true;
 
@@ -8932,6 +9017,17 @@ function installSegmentRefineNode(nodeType, nodeData) {
             const originalCallback = execution.callback;
             execution.callback = (value) => {
                 originalCallback?.call(execution, value);
+                syncSegmentRefineWidgets(node);
+                node.setDirtyCanvas?.(true, true);
+            };
+        }
+        // The 2D node's sizing combo gates which target rows are meaningful.
+        const sizing = getWidget(node, "latent_upscale_sizing");
+        if (sizing && !sizing.__h3RefineSizingBound) {
+            sizing.__h3RefineSizingBound = true;
+            const originalCallback = sizing.callback;
+            sizing.callback = (value) => {
+                originalCallback?.call(sizing, value);
                 syncSegmentRefineWidgets(node);
                 node.setDirtyCanvas?.(true, true);
             };
