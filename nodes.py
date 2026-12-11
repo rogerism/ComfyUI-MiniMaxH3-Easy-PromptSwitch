@@ -257,6 +257,31 @@ SEGMENT_REFINE_EXECUTION_MODES = (
     SEGMENT_REFINE_WHOLE,
     SEGMENT_REFINE_TILED,
 )
+# --- 2D latent-upscale backend -------------------------------------------
+# The 3D upscaler is bundled with this package; the 2D one is an optional
+# external custom node (LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler) that
+# reads weights from the same models/latent_upscale_models folder.  Keeping the
+# two backends in separate nodes means the built-in 3D path never has to touch
+# a third-party module, and the 2D node can expose the extra options its
+# network actually supports.
+LATENT_UPSCALE_2D_NODE_NAMES = (
+    "MinimaxH3LatentUpscalerNode2D",
+    "MinimaxH3LatentUpscaler2D",
+    "MiniMaxH3LatentUpscaler2D",
+)
+# The external 2D node dispatches on these display strings.
+LATENT_UPSCALE_2D_MODE_SCALE = "scale by multiplier"
+LATENT_UPSCALE_2D_MODE_TARGET = "target dimensions"
+LATENT_UPSCALE_2D_MODE_MEGAPIXELS = "megapixels"
+LATENT_UPSCALE_2D_MODES = (
+    LATENT_UPSCALE_2D_MODE_SCALE,
+    LATENT_UPSCALE_2D_MODE_TARGET,
+    LATENT_UPSCALE_2D_MODE_MEGAPIXELS,
+)
+# Both upscaler nodes round the target to this pixel grid before dividing by
+# the VAE downsample factor.
+LATENT_UPSCALE_ALIGN = 32
+LATENT_UPSCALE_VAE_DOWNSAMPLE = 16
 SELECTED_VIDEO_SEGMENT_WHOLE = "whole_video"
 SELECTED_VIDEO_SEGMENT_TIME_CUTS = "time_cuts"
 SELECTED_VIDEO_SEGMENT_FRAME_CUTS = "frame_cuts"
@@ -6441,6 +6466,136 @@ class MiniMaxH3EasySegmentCollect:
         return (MiniMaxH3SegmentResult(plan=plan, samples=tuple(samples)),)
 
 
+def _resolve_2d_upscaler_node():
+    """Return the external 2D upscaler node class.
+
+    The 2D network is not bundled: it lives in the optional
+    LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler custom node.  Failing loudly
+    here is deliberate — silently falling back to the 3D network would upscale
+    with different weights than the user selected.
+    """
+    node_class = _registered_node_class(*LATENT_UPSCALE_2D_NODE_NAMES)
+    if node_class is None:
+        raise RuntimeError(
+            "MiniMax H3 Easy Segment Refine (2D) needs the external upscaler "
+            "node 'MinimaxH3LatentUpscalerNode2D' from "
+            "LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler. Install that custom "
+            "node, put its checkpoint in models/latent_upscale_models, and "
+            "restart ComfyUI. Use 'MiniMax H3 Easy Segment Refine' instead if "
+            "you want the bundled 3D upscaler."
+        )
+    return node_class
+
+
+def _latent_upscale_2d_mode_config(
+    mode: str,
+    scale: float,
+    target_width: int,
+    target_height: int,
+    megapixels: float,
+) -> dict[str, Any]:
+    """Build the mode dict the external 2D upscaler expects."""
+    requested = str(mode or LATENT_UPSCALE_2D_MODE_SCALE)
+    if requested == LATENT_UPSCALE_2D_MODE_TARGET:
+        width = max(0, int(target_width or 0))
+        height = max(0, int(target_height or 0))
+        # A zero side means "no explicit target"; fall back to the multiplier
+        # so the run does not collapse to a 1x1 latent.
+        if width and height:
+            return {"mode": LATENT_UPSCALE_2D_MODE_TARGET, "width": width, "height": height}
+    elif requested == LATENT_UPSCALE_2D_MODE_MEGAPIXELS:
+        return {
+            "mode": LATENT_UPSCALE_2D_MODE_MEGAPIXELS,
+            "megapixels": max(0.1, float(megapixels or 1.0)),
+        }
+    return {
+        "mode": LATENT_UPSCALE_2D_MODE_SCALE,
+        "scale": max(1.0, float(scale or 1.0)),
+    }
+
+
+def _latent_upscale_output_size(
+    latent_height: int,
+    latent_width: int,
+    mode_config: Mapping[str, Any],
+) -> tuple[int, int]:
+    """Resolve the output latent grid without loading any weights.
+
+    Mirrors the pixel-grid alignment both upscalers perform, so progress
+    planning and the real run agree on the final canvas.  Shared by the 3D and
+    2D nodes because the sizing math is identical — only the network differs.
+    Returns (h, w) in latent units.
+    """
+    mode = str(mode_config.get("mode") or LATENT_UPSCALE_2D_MODE_SCALE)
+    if mode == LATENT_UPSCALE_2D_MODE_TARGET:
+        pixel_w = float(mode_config.get("width") or 0)
+        pixel_h = float(mode_config.get("height") or 0)
+    elif mode == LATENT_UPSCALE_2D_MODE_MEGAPIXELS:
+        pixels = max(0.1, float(mode_config.get("megapixels") or 1.0)) * 1024 * 1024
+        aspect = float(latent_width) / max(1, int(latent_height))
+        pixel_h = (pixels / aspect) ** 0.5
+        pixel_w = pixel_h * aspect
+    else:
+        factor = float(mode_config.get("scale") or 1.0)
+        pixel_w = float(latent_width) * LATENT_UPSCALE_VAE_DOWNSAMPLE * factor
+        pixel_h = float(latent_height) * LATENT_UPSCALE_VAE_DOWNSAMPLE * factor
+    grid = LATENT_UPSCALE_ALIGN
+    downsample = LATENT_UPSCALE_VAE_DOWNSAMPLE
+    out_w = max(1, int(round(round(pixel_w / grid) * grid / downsample)))
+    out_h = max(1, int(round(round(pixel_h / grid) * grid / downsample)))
+    return out_h, out_w
+
+
+def _run_2d_latent_upscaler(
+    video_latent: torch.Tensor,
+    model_name: str,
+    mode_config: Mapping[str, Any],
+    device: str,
+    precision: str,
+    sharpness: int = 1,
+    chunk_frames: int = 32,
+) -> torch.Tensor:
+    """Invoke the external 2D upscaler and return its 5D video latent.
+
+    The 2D node's ``execute`` signature differs from the bundled 3D one: its
+    fifth positional argument is ``force_unload`` (not ``enable_chunking``) and
+    the chunk size arrives through a nested ``temporal_chunking`` dict.
+    """
+    node_class = _resolve_2d_upscaler_node()
+    frames = int(chunk_frames or 0)
+    temporal_chunking = (
+        {"temporal_chunking": "chunked", "chunk_frames": frames}
+        if frames > 0
+        else {"temporal_chunking": "single pass"}
+    )
+    result = node_class.execute(
+        {"samples": video_latent},
+        str(model_name),
+        dict(mode_config),
+        LATENT_UPSCALE_ALIGN,
+        # force_unload: the H3 denoiser needs the VRAM back for sampling.
+        True,
+        str(device),
+        str(precision),
+        sharpness=int(sharpness or 1),
+        temporal_chunking=temporal_chunking,
+    )
+    # V3 nodes return io.NodeOutput, which is neither a tuple nor a Mapping:
+    # it exposes ``.result`` (a tuple of the positional outputs) and supports
+    # ``result[0]``. Legacy nodes return a bare tuple. Normalise both before
+    # reading the latent dict, otherwise every 2D call fails here.
+    if isinstance(result, (tuple, list)):
+        payload = result[0] if result else None
+    else:
+        payload = getattr(result, "result", result)
+        if isinstance(payload, (tuple, list)):
+            payload = payload[0] if payload else None
+    samples = payload.get("samples") if isinstance(payload, Mapping) else None
+    if not isinstance(samples, torch.Tensor) or samples.ndim != 5:
+        raise RuntimeError("The H3 2D latent upscaler returned an invalid video latent")
+    return samples
+
+
 class MiniMaxH3EasySegmentRefine:
     """Refine a context chain one segment at a time.
 
@@ -6453,6 +6608,8 @@ class MiniMaxH3EasySegmentRefine:
     FUNCTION = "refine_chain"
     RETURN_TYPES = (SEGMENT_RESULT_TYPE,)
     RETURN_NAMES = ("refined_segments",)
+    # Subclasses override how the latent second pass is executed.
+    UPSCALER_LABEL = "builtin_3d"
     DESCRIPTION = (
         "Run a resolution-aware second pass per context segment. Each segment keeps its own "
         "prompt and media references, then passes its refined tail to the next segment. "
@@ -6637,6 +6794,7 @@ class MiniMaxH3EasySegmentRefine:
         delivery_frames: int,
         motion_context: bool = False,
         sampling_model=None,
+        upscale_options: Mapping[str, Any] | None = None,
     ) -> tuple[torch.Tensor, int, int]:
         base_width = int(plan["width"])
         base_height = int(plan["height"])
@@ -6680,18 +6838,14 @@ class MiniMaxH3EasySegmentRefine:
                 pass
         # The built-in 3D node keeps the segment path independent from any
         # separately installed latent-upscaler custom node.
-        result = MiniMaxH3EasyLatentUpscaler3D.execute(
-            {"samples": source_video},
+        upscaled = cls._upscale_latent_body(
+            source_video,
             str(latent_upscale_model),
-            {"mode": "scale by multiplier", "scale": float(latent_upscale_scale)},
-            32,
-            True,
+            float(latent_upscale_scale),
             str(latent_upscale_device),
             str(latent_upscale_precision),
-        )[0]
-        upscaled = result.get("samples") if isinstance(result, Mapping) else None
-        if not isinstance(upscaled, torch.Tensor) or upscaled.ndim != 5:
-            raise RuntimeError("H3 latent upscaler returned an invalid video latent")
+            dict(upscale_options or {}),
+        )
         upscaled = cls._crop_refine_video_body(
             upscaled,
             head_frames,
@@ -6699,6 +6853,73 @@ class MiniMaxH3EasySegmentRefine:
             motion_context=motion_context,
         )
         return upscaled.detach().to("cpu").contiguous(), int(upscaled.shape[-1]) * 16, int(upscaled.shape[-2]) * 16
+
+    # --- latent upscaler hooks -------------------------------------------
+    # Subclasses swap the network and its option set. The base class stays
+    # hard-wired to the bundled 3D node so it never imports a third-party
+    # module at import time.
+
+    @classmethod
+    def _upscale_call_config(
+        cls,
+        latent_upscale_scale: float,
+        upscale_options: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], int, int]:
+        """Return (mode_config, sharpness, chunk_frames) for the upscaler.
+
+        The base node only supports multiplier sizing, which is all the
+        bundled 3D network implements.
+        """
+        return (
+            {
+                "mode": LATENT_UPSCALE_2D_MODE_SCALE,
+                "scale": max(1.0, float(latent_upscale_scale or 1.0)),
+            },
+            1,
+            0,
+        )
+
+    @classmethod
+    def _upscale_latent_body(
+        cls,
+        source_video: torch.Tensor,
+        latent_upscale_model: str,
+        latent_upscale_scale: float,
+        device: str,
+        precision: str,
+        upscale_options: Mapping[str, Any],
+    ) -> torch.Tensor:
+        """Run the learned latent upscaler for one segment (bundled 3D)."""
+        mode_config, _sharpness, _chunk_frames = cls._upscale_call_config(
+            latent_upscale_scale, upscale_options,
+        )
+        result = MiniMaxH3EasyLatentUpscaler3D.execute(
+            {"samples": source_video},
+            str(latent_upscale_model),
+            mode_config,
+            LATENT_UPSCALE_ALIGN,
+            True,
+            str(device),
+            str(precision),
+        )[0]
+        upscaled = result.get("samples") if isinstance(result, Mapping) else None
+        if not isinstance(upscaled, torch.Tensor) or upscaled.ndim != 5:
+            raise RuntimeError("H3 latent upscaler returned an invalid video latent")
+        return upscaled
+
+    @classmethod
+    def _planned_latent_grid(
+        cls,
+        latent_height: int,
+        latent_width: int,
+        latent_upscale_scale: float,
+        upscale_options: Mapping[str, Any],
+    ) -> tuple[int, int]:
+        """Predict the upscaled latent grid for progress planning."""
+        mode_config, _sharpness, _chunk_frames = cls._upscale_call_config(
+            latent_upscale_scale, upscale_options,
+        )
+        return _latent_upscale_output_size(latent_height, latent_width, mode_config)
 
     @staticmethod
     def _audio_reference_from_previous(
@@ -6777,6 +6998,7 @@ class MiniMaxH3EasySegmentRefine:
         target_width: int,
         target_height: int,
         latent_upscale_scale: float,
+        upscale_options: Mapping[str, Any] | None = None,
     ) -> tuple[int, int]:
         """Resolve the canvas size without loading a model, for progress planning."""
         base_width = int(plan["width"])
@@ -6793,11 +7015,14 @@ class MiniMaxH3EasySegmentRefine:
             motion_context=str(plan.get("continuity_mode") or CONTEXT_CONTINUITY_LATENT)
             == CONTEXT_CONTINUITY_LATENT,
         )
-        scale = float(latent_upscale_scale)
-        grid = 32
-        latent_width = max(1, int(round(round(source_video.shape[-1] * 16 * scale / grid) * grid / 16)))
-        latent_height = max(1, int(round(round(source_video.shape[-2] * 16 * scale / grid) * grid / 16)))
-        return latent_width * 16, latent_height * 16
+        options = dict(upscale_options or {})
+        out_h, out_w = cls._planned_latent_grid(
+            int(source_video.shape[-2]),
+            int(source_video.shape[-1]),
+            float(latent_upscale_scale),
+            options,
+        )
+        return out_w * 16, out_h * 16
 
     @staticmethod
     def _tiled_sample(
@@ -6998,6 +7223,7 @@ class MiniMaxH3EasySegmentRefine:
         tile_overlap,
         tile_fade,
         segment_seeds="default",
+        **upscale_options,
     ):
         if not isinstance(h3_context, MiniMaxH3Context):
             raise ValueError("Connect the H3 Context output from MiniMax H3 Easy Context Segments")
@@ -7023,6 +7249,17 @@ class MiniMaxH3EasySegmentRefine:
         execution = str(refine_execution or SEGMENT_REFINE_WHOLE)
         if execution not in SEGMENT_REFINE_EXECUTION_MODES:
             raise ValueError(f"Unsupported segment refine execution mode: {execution}")
+        # The 2D subclass declares extra widgets; ComfyUI passes them as
+        # keyword arguments. Normalise the names here so the hooks below always
+        # receive the same option dict, whichever node is running.
+        upscale_options = {
+            "sizing": upscale_options.get("latent_upscale_sizing"),
+            "megapixels": upscale_options.get("latent_upscale_megapixels"),
+            "sharpness": upscale_options.get("latent_upscale_sharpness"),
+            "chunk_frames": upscale_options.get("latent_upscale_chunk_frames"),
+            "target_width": int(target_width),
+            "target_height": int(target_height),
+        }
         steps_per_segment = max(1, int(sigmas.shape[-1]) - 1)
         segment_seed_values = parse_segment_seeds(segment_seeds, len(shots), seed)
         planned_passes = len(shots)
@@ -7036,6 +7273,7 @@ class MiniMaxH3EasySegmentRefine:
                         int(target_width),
                         int(target_height),
                         float(latent_upscale_scale),
+                        upscale_options=upscale_options,
                     ),
                     int(tile_width),
                     int(tile_height),
@@ -7096,6 +7334,7 @@ class MiniMaxH3EasySegmentRefine:
                 output_frames,
                 motion_context=motion_context,
                 sampling_model=model,
+                upscale_options=upscale_options,
             )
 
             prompt_text = (
@@ -7314,6 +7553,8 @@ class MiniMaxH3EasySegmentRefine:
         refined_plan = dict(plan)
         refined_plan["refine_mode"] = str(refine_mode)
         refined_plan["refine_execution"] = execution
+        if str(refine_mode) == "latent_upscale":
+            refined_plan["refine_upscaler"] = cls.UPSCALER_LABEL
         if execution == SEGMENT_REFINE_TILED:
             refined_plan["tile_width"] = int(tile_width)
             refined_plan["tile_height"] = int(tile_height)
@@ -7324,6 +7565,172 @@ class MiniMaxH3EasySegmentRefine:
         refined_plan["refine_stage"] = int(plan.get("refine_stage") or 0) + 1
         terminal_progress.finish()
         return (MiniMaxH3SegmentResult(plan=refined_plan, samples=tuple(refined_samples)),)
+
+
+class MiniMaxH3EasySegmentRefine2D(MiniMaxH3EasySegmentRefine):
+    """Segment second pass driven by the external 2D latent upscaler.
+
+    Same per-segment refine pipeline as the base node, but the learned latent
+    upscaling step hands the work to LBH-123-AI's
+    ``MinimaxH3LatentUpscalerNode2D`` instead of the bundled 3D network.
+
+    Why a separate node instead of a backend dropdown: the 2D network ships in
+    a third-party custom node, and its ``execute`` signature differs from the
+    3D one (``force_unload`` instead of ``enable_chunking``, plus ``sharpness``
+    and a nested ``temporal_chunking`` dict). Splitting keeps the built-in 3D
+    node free of any optional dependency and lets this node expose the extra
+    options the 2D network actually supports.
+    """
+
+    CATEGORY = "MiniMax H3 Easy"
+    FUNCTION = "refine_chain"
+    RETURN_TYPES = (SEGMENT_RESULT_TYPE,)
+    RETURN_NAMES = ("refined_segments",)
+    UPSCALER_LABEL = "external_2d"
+    DESCRIPTION = (
+        "Segment second pass powered by the external 2D H3 latent upscaler "
+        "(LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler). Compared with the 3D "
+        "network this one reconstructs noticeably more detail at mild scales "
+        "(~1.1-1.4x). Requires that custom node plus a 2D checkpoint in "
+        "models/latent_upscale_models."
+    )
+
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        return repr(tuple(kwargs.get(key) for key in (
+            "refine_mode", "seed", "refine_execution", "target_width", "target_height",
+            "latent_upscale_model", "latent_upscale_scale", "latent_upscale_device",
+            "latent_upscale_precision", "tile_width", "tile_height", "tile_overlap",
+            "tile_fade", "segment_seeds", "latent_upscale_sizing",
+            "latent_upscale_megapixels", "latent_upscale_sharpness",
+            "latent_upscale_chunk_frames",
+        )))
+
+    @classmethod
+    def _upscale_model_choices(cls) -> list[str]:
+        return super()._upscale_model_choices()
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        # Follow the external 2D node's own row order: pick the checkpoint,
+        # pick how the size is derived, then tune whatever that mode needs.
+        # The list is rebuilt instead of appended — appending would leave the
+        # sizing selector *below* device/precision, so users would have to
+        # scroll past the parameters before choosing the mode that creates them.
+        base_required = super().INPUT_TYPES()["required"]
+        extra = {
+            "latent_upscale_sizing": (
+                list(LATENT_UPSCALE_2D_MODES),
+                {"default": LATENT_UPSCALE_2D_MODE_SCALE},
+            ),
+            "latent_upscale_megapixels": (
+                "FLOAT",
+                {"default": 1.0, "min": 0.1, "max": 16.0, "step": 0.1},
+            ),
+            "latent_upscale_sharpness": (
+                "INT",
+                {"default": 1, "min": 1, "max": 6, "step": 1},
+            ),
+            "latent_upscale_chunk_frames": (
+                "INT",
+                {"default": 32, "min": 0, "max": 256, "step": 4},
+            ),
+        }
+        order = (
+            "refine_mode", "h3_context", "segments", "model", "sampler", "sigmas",
+            "seed", "refine_execution",
+            # --- 2D upscaler block: model -> sizing mode -> that mode's rows ---
+            # target_width/target_height are base-class widgets, but they are
+            # also the pixel-size rows of "target dimensions", so they sit here
+            # instead of above the checkpoint. In pixel_resize mode the whole
+            # latent block below is hidden, so they still read as one pair.
+            "latent_upscale_model",
+            "latent_upscale_sizing",
+            "target_width",
+            "target_height",
+            "latent_upscale_scale",
+            "latent_upscale_megapixels",
+            "latent_upscale_sharpness",
+            "latent_upscale_chunk_frames",
+            "latent_upscale_device",
+            "latent_upscale_precision",
+            # --- tiling and seeds stay at the tail ---
+            "tile_width", "tile_height", "tile_overlap", "tile_fade", "segment_seeds",
+        )
+        required = {}
+        for name in order:
+            if name in extra:
+                required[name] = extra[name]
+            elif name in base_required:
+                required[name] = base_required[name]
+        return {"required": required}
+
+    @classmethod
+    def _upscale_call_config(
+        cls,
+        latent_upscale_scale: float,
+        upscale_options: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], int, int]:
+        options = dict(upscale_options or {})
+        mode_config = _latent_upscale_2d_mode_config(
+            str(options.get("sizing") or LATENT_UPSCALE_2D_MODE_SCALE),
+            float(latent_upscale_scale or 1.0),
+            int(options.get("target_width") or 0),
+            int(options.get("target_height") or 0),
+            float(options.get("megapixels") or 1.0),
+        )
+        return (
+            mode_config,
+            int(options.get("sharpness") or 1),
+            int(options.get("chunk_frames") or 0),
+        )
+
+    @classmethod
+    def _upscale_latent_body(
+        cls,
+        source_video: torch.Tensor,
+        latent_upscale_model: str,
+        latent_upscale_scale: float,
+        device: str,
+        precision: str,
+        upscale_options: Mapping[str, Any],
+    ) -> torch.Tensor:
+        mode_config, sharpness, chunk_frames = cls._upscale_call_config(
+            latent_upscale_scale, upscale_options,
+        )
+        return _run_2d_latent_upscaler(
+            source_video,
+            str(latent_upscale_model),
+            mode_config,
+            str(device),
+            str(precision),
+            sharpness=sharpness,
+            chunk_frames=chunk_frames,
+        )
+
+    @classmethod
+    def _planned_latent_grid(
+        cls,
+        latent_height: int,
+        latent_width: int,
+        latent_upscale_scale: float,
+        upscale_options: Mapping[str, Any],
+    ) -> tuple[int, int]:
+        mode_config, _sharpness, _chunk_frames = cls._upscale_call_config(
+            latent_upscale_scale, upscale_options,
+        )
+        return _latent_upscale_output_size(latent_height, latent_width, mode_config)
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, refine_mode="pixel_resize", latent_upscale_model=None):
+        mode = str(refine_mode or "pixel_resize").strip().lower()
+        if mode in {"pixel_resize", "pixel resize"}:
+            return True
+        if mode == "latent_upscale":
+            if not latent_upscale_model or str(latent_upscale_model).startswith("("):
+                return "Select a 2D H3 latent upscaler model for latent_upscale mode"
+            return True
+        return f"Unsupported segment refine mode: {refine_mode}"
 
 
 class MiniMaxH3EasySegmentDecode:
@@ -7853,6 +8260,7 @@ NODE_CLASS_MAPPINGS = {
     "MiniMaxH3EasySegmentStep": MiniMaxH3EasySegmentStep,
     "MiniMaxH3EasySegmentCollect": MiniMaxH3EasySegmentCollect,
     "MiniMaxH3EasySegmentRefine": MiniMaxH3EasySegmentRefine,
+    "MiniMaxH3EasySegmentRefine2D": MiniMaxH3EasySegmentRefine2D,
     "MiniMaxH3EasySegmentDecode": MiniMaxH3EasySegmentDecode,
     "MiniMaxH3EasySelectedVideoContext": MiniMaxH3EasySelectedVideoContext,
     "MiniMaxH3EasyAspectRatio": MiniMaxH3EasyAspectRatio,
