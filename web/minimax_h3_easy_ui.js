@@ -50,6 +50,36 @@ let promptOptimizerSettingsCache = { ...PROMPT_OPTIMIZER_SETTINGS_DEFAULTS };
 let promptOptimizerSettingsLoaded = false;
 let promptOptimizerSettingsPromise = null;
 let promptOptimizerSettingsModal = null;
+// 参考媒体接在处理节点后面时，优化器拿不到文件名。复用链上输出节点
+// （预览/保存）落盘的那张图作为视觉证据，不再要求参考输入直连加载器。
+const PREVIEW_OUTPUT_CLASSES = new Set([
+    "PreviewImage",
+    "SaveImage",
+    "PreviewAny",
+    "SaveAnimatedWEBP",
+    "SaveAnimatedPNG",
+    "SaveVideo",
+    "SaveWEBM",
+    "VHS_VideoCombine",
+    "SaveAudio",
+    "PreviewAudio",
+]);
+const PREVIEW_MEDIA_EXTENSIONS = Object.freeze({
+    image: /\.(png|jpe?g|webp|gif|bmp)$/i,
+    video: /\.(mp4|webm|mov|mkv|avi|m4v)$/i,
+    audio: /\.(mp3|wav|flac|ogg|m4a|aac)$/i,
+});
+const PREVIEW_CAPTURE_TIMEOUT_MS = 12000;
+const PREVIEW_CAPTURE_POLL_MS = 300;
+const PREVIEW_CAPTURE_MAX_UPSTREAM = 60;
+const PREVIEW_FINGERPRINT_SKIP = new Set([
+    "prompt",
+    "media_state",
+    "prompt_optimizer_resources",
+    "prompt_optimizer_marker",
+    "prompt_optimizer_settings",
+    "prompt_optimizer_scene_guide",
+]);
 const RUNTIME_REF_PREFIX = "__MINIMAX_H3_REF_";
 const UNRESOLVED_REF_PREFIX = "__MINIMAX_H3_UNRESOLVED_REF_";
 const DIALOGUE_CLASS = "h3-dialogue-block";
@@ -3095,6 +3125,7 @@ function sourceFilename(node, mediaType) {
     ];
     for (const widget of ordered) {
         const name = String(widget?.name || "").toLowerCase();
+        if (name.includes("prefix")) continue;
         const filename = widgetFilename(widget?.value);
         if (!filename) continue;
         if (preferredSet.has(name) || /\.(png|jpe?g|webp|gif|bmp|mp4|webm|mov|mkv|avi|m4v|mp3|wav|flac|ogg|m4a)$/i.test(filename)) return filename;
@@ -5693,17 +5724,52 @@ const SLOT_DRAG_TIP_GAP = 6;
 const promptSlotDragTipState = { element: null, lockedTop: null, scale: 1 };
 // ─── [实验] 结束 ──────────────────────────────────────────────────────────
 
-// 浮窗宽度跟着标题长度走（不塞测量节点，按字符宽度估算：全角算一个字宽，半角约 0.6）。
+// 浮窗宽度跟着标题长度走（不塞测量节点，用 canvas 实测：和输入框同一套字体，量出来就是排版宽度）。
+// 早先是纯按字符估（全角 11px / 半角 6.6px）：中文刚好一分不差，但纯英文数字会被低估 ——
+// 数字与大写在 Segoe UI Semibold 下都超过 0.6 字宽（W≈11.8、AE2026≈41.7 而估 39.6），
+// 名字区按估算值一卡，末尾就冒出省略号（用户实报：只有英文和数字的名字会差一点）。
+// 所以优先实测，量不到（测试桩 / 无 canvas 的环境）才退回估算。
 function promptSlotTipTextWidth(text) {
+    const value = String(text || "");
+    if (!value) return 0;
+    let context = promptSlotTipTextWidth.canvas;
+    if (context === undefined) {
+        context = null;
+        try {
+            const probe = typeof document !== "undefined"
+                ? document.createElement?.("canvas")?.getContext?.("2d")
+                : null;
+            if (probe) {
+                // 与 .h3-prompt-slot-tip-input 的 font 一字不差，否则量出来的不是排版宽度。
+                probe.font = '600 11px system-ui, "Segoe UI", sans-serif';
+                probe.letterSpacing = "0px"; // 输入框是 letter-spacing: 0；不写会带上字体默认字距
+                // 字体串被拒绝时 ctx.font 仍是默认的 10px sans-serif，量出来会偏小 —— 宁可不量。
+                if (String(probe.font).includes("11px")) context = probe;
+            }
+        } catch (error) {
+            context = null;
+        }
+        promptSlotTipTextWidth.canvas = context; // 量不了就记成 null，别每次悬停再失败一遍
+    }
+    if (context) {
+        try {
+            const measured = context.measureText(value).width;
+            if (Number.isFinite(measured) && measured > 0) return measured;
+        } catch (error) {
+            // 落到下面的估算
+        }
+    }
     let width = 0;
-    for (const char of String(text || "")) {
-        width += (char.codePointAt(0) || 0) > 0x2e7f ? 11 : 6.6;
+    for (const char of value) {
+        width += (char.codePointAt(0) || 0) > 0x2e7f ? 11 : 6.9;
     }
     return width;
 }
 
 function promptSlotTipInputWidth(text) {
-    const raw = promptSlotTipTextWidth(text) + 8; // 输入框左右内边距 + 留一点余量，免得刚好卡出省略号
+    // 8 = 输入框左右内边距 6 + 边框 2；再留 2px 余量吃掉亚像素取整 ——
+    // 文字宽度和可用宽度刚好相等时，半个像素的差也会把末尾变成省略号。
+    const raw = Math.ceil(promptSlotTipTextWidth(text)) + 8 + 2;
     return Math.round(Math.min(PROMPT_SLOT_TIP_MAX_WIDTH, Math.max(PROMPT_SLOT_TIP_MIN_WIDTH, raw)));
 }
 
@@ -7534,6 +7600,8 @@ function sourceAssetDescriptor(node, mediaType) {
         const value = widget?.value;
         const filename = typeof value === "object" ? String(value?.filename || value?.name || "") : String(value || "");
         if (!filename || /^data:|^blob:|^https?:/i.test(filename)) continue;
+        // filename_prefix 是保存前缀，不是可读的输入文件。
+        if (String(widget?.name || "").toLowerCase().includes("prefix")) continue;
         if (!preferredSet.has(String(widget?.name || "").toLowerCase()) && !/\.(png|jpe?g|webp|gif|bmp|mp4|webm|mov|mkv|avi|m4v|mp3|wav|flac|ogg|m4a|aac)$/i.test(filename)) continue;
         return {
             filename,
@@ -7542,6 +7610,323 @@ function sourceAssetDescriptor(node, mediaType) {
         };
     }
     return null;
+}
+
+function isPreviewOutputNode(node) {
+    if (!node) return false;
+    if (node.constructor?.nodeData?.output_node === true) return true;
+    if (node.isOutputNode === true) return true;
+    // 少数自定义输出节点没有暴露 nodeData，用类名兜底。
+    return PREVIEW_OUTPUT_CLASSES.has(String(node.comfyClass || node.type || ""));
+}
+
+// 只有「会落盘一份媒体」的预览/保存节点能当证据来源。
+// 不能用 output_node === true 代替：H3 主节点本身也是输出节点（要回传 UI），
+// 一旦把它当候选，局部执行的目标就变成了生成节点，整条链路会照跑。
+function isMediaSinkNode(node) {
+    if (!node) return false;
+    const cls = String(node.comfyClass || node.type || "");
+    if (PREVIEW_OUTPUT_CLASSES.has(cls)) return true;
+    return /^(Preview|Save)/i.test(cls) && isPreviewOutputNode(node);
+}
+
+// 读取媒体关掉时，优化器根本不会发媒体，「取预览产物」这套就没有意义：
+// 既不该为本就用不上的图去排一次队，也不该让资源列表里冒出伪文件名。
+function previewEvidenceEnabled() {
+    return promptOptimizerSettingsCache?.read_media === true;
+}
+
+function previewOutputImages(node) {
+    // app.nodeOutputs 是权威来源；写入失败或前端版本不暴露该字段时，
+    // 用本节点缓存兜住刚跑出来的那一份。刚跑出来的结果在一分钟内优先，
+    // 之后回落到 app.nodeOutputs，让用户手动重跑的结果生效。
+    const live = app.nodeOutputs?.[String(node?.id)];
+    const cached = node?.__h3PreviewOutput;
+    const cachedAt = Number(node?.__h3PreviewAt) || 0;
+    const preferCached = Boolean(cached) && cachedAt > 0 && Date.now() - cachedAt < 60000;
+    const entry = preferCached ? cached : (Array.isArray(live?.images) ? live : cached);
+    const images = Array.isArray(entry?.images) ? entry.images : [];
+    return images.filter((image) => image
+        && String(image.filename || "")
+        && ["temp", "output"].includes(String(image.type || "temp")));
+}
+
+function pickPreviewImage(node, mediaType) {
+    const pattern = PREVIEW_MEDIA_EXTENSIONS[mediaType];
+    if (!pattern) return null;
+    for (const image of previewOutputImages(node)) {
+        if (pattern.test(String(image.filename))) return image;
+    }
+    return null;
+}
+
+// 只看一层下游：预览节点必须直接挂在参考输入的那个输出口上，
+// 中间再串处理就不能代表参考输入的真实内容。
+function previewCandidatesFor(source, sourceSlot) {
+    if (!source) return [];
+    const graph = source.graph || app.graph;
+    const slot = Number(sourceSlot) || 0;
+    const output = Array.isArray(source.outputs) ? source.outputs[slot] : null;
+    const linkIds = Array.isArray(output?.links) ? output.links : [];
+    const result = [];
+    const seen = new Set();
+    for (const linkId of linkIds) {
+        const link = getNativeGraphLink(graph, linkId);
+        const targetId = link?.target_id ?? link?.targetId;
+        if (targetId == null) continue;
+        const target = graph?.getNodeById?.(Number(targetId));
+        if (!target || seen.has(target.id)) continue;
+        if (!isMediaSinkNode(target)) continue;
+        seen.add(target.id);
+        result.push(target);
+    }
+    return result;
+}
+
+// 预览/保存节点自带 IMAGE 输出且是直通（SaveImage 家族），所以它既可能挂在
+// 参考输入的上游（串联预览），也可能挂在源节点的下游（旁挂预览），两头都要认。
+function previewOutputTargets(source, sourceSlot) {
+    const targets = [];
+    if (isMediaSinkNode(source)) targets.push(source);
+    for (const target of previewCandidatesFor(source, sourceSlot)) {
+        if (!targets.includes(target)) targets.push(target);
+    }
+    return targets;
+}
+
+function previewOutputAsset(source, sourceSlot, mediaType) {
+    for (const target of previewOutputTargets(source, sourceSlot)) {
+        const image = pickPreviewImage(target, mediaType);
+        if (!image) continue;
+        return {
+            node: target,
+            asset: {
+                filename: String(image.filename),
+                subfolder: String(image.subfolder || ""),
+                storage: String(image.type || "temp"),
+            },
+        };
+    }
+    return null;
+}
+
+function previewUpstreamCount(node) {
+    const graph = node?.graph || app.graph;
+    const seen = new Set();
+    const queue = [node];
+    while (queue.length && seen.size <= PREVIEW_CAPTURE_MAX_UPSTREAM) {
+        const current = queue.shift();
+        if (!current || seen.has(current.id)) continue;
+        seen.add(current.id);
+        for (const input of Array.isArray(current.inputs) ? current.inputs : []) {
+            const link = getNativeGraphLink(graph, input?.link);
+            const originId = link?.origin_id ?? link?.originId;
+            if (originId == null) continue;
+            const origin = graph?.getNodeById?.(Number(originId));
+            if (origin && !seen.has(origin.id)) queue.push(origin);
+        }
+    }
+    return seen.size;
+}
+
+// 参数指纹只用来判断“这张预览图是不是当前参数跑出来的”。
+// 大文本/内部载荷不参与，避免 prompt 编辑把签名打乱。
+function previewUpstreamFingerprint(node) {
+    const graph = node?.graph || app.graph;
+    const seen = new Set();
+    const queue = [node];
+    const parts = [];
+    while (queue.length && parts.length < PREVIEW_CAPTURE_MAX_UPSTREAM) {
+        const current = queue.shift();
+        if (!current || seen.has(current.id)) continue;
+        seen.add(current.id);
+        const widgets = (Array.isArray(current.widgets) ? current.widgets : [])
+            .filter((widget) => !PREVIEW_FINGERPRINT_SKIP.has(String(widget?.name || "")))
+            .map((widget) => {
+                const value = widget?.value;
+                const text = value && typeof value === "object" ? JSON.stringify(value) : String(value ?? "");
+                return `${widget?.name}=${text.slice(0, 96)}`;
+            })
+            .join("|");
+        parts.push(`${current.id}:${current.comfyClass || current.type || ""}:${widgets}`);
+        for (const input of Array.isArray(current.inputs) ? current.inputs : []) {
+            const link = getNativeGraphLink(graph, input?.link);
+            const originId = link?.origin_id ?? link?.originId;
+            if (originId == null) continue;
+            const origin = graph?.getNodeById?.(Number(originId));
+            if (origin && !seen.has(origin.id)) queue.push(origin);
+        }
+    }
+    return parts.sort().join(";");
+}
+
+function mergePreviewOutputs(outputs, previewNodes) {
+    if (!outputs) return false;
+    let merged = false;
+    for (const target of previewNodes) {
+        const entry = outputs[String(target.id)];
+        if (!entry) continue;
+        // 前端把 nodeOutputs 做成只读 store 的版本里，直接赋值会被忽略，
+        // 所以额外在节点上留一份，读取时作为兜底。
+        target.__h3PreviewOutput = entry;
+        target.__h3PreviewAt = Date.now();
+        app.nodeOutputs ||= {};
+        app.nodeOutputs[String(target.id)] = entry;
+        merged = true;
+    }
+    return merged;
+}
+
+// 序列化后的连线是 [nodeId, slot]，list 输入是它的嵌套数组。
+// 只有第一段能对上 prompt 里的节点键才算连线，免得把 [512, 0] 这类
+// 数值控件当成依赖。
+function gatherPromptRefs(value, prompt, out) {
+    if (!Array.isArray(value)) return;
+    if (value.length === 2) {
+        const head = value[0];
+        if ((typeof head === "string" || typeof head === "number")
+            && typeof value[1] === "number"
+            && prompt[String(head)]) {
+            out.push(String(head));
+            return;
+        }
+    }
+    for (const item of value) gatherPromptRefs(item, prompt, out);
+}
+
+// partial_execution_targets 只决定「哪些输出节点算数」，校验和执行仍要走
+// 整张 prompt；某些版本/自定义节点组合下下游依然会被带起来。这里直接按
+// 连线闭包裁出「预览节点 + 它的上游」，提交的就是真正要跑的那一小块。
+function previewPromptSubset(prompt, targetIds) {
+    if (!prompt) return null;
+    const keep = new Set();
+    const stack = targetIds.map(String);
+    while (stack.length) {
+        const id = stack.pop();
+        if (keep.has(id) || !prompt[id]) continue;
+        keep.add(id);
+        const inputs = prompt[id]?.inputs;
+        if (!inputs || typeof inputs !== "object") continue;
+        const refs = [];
+        for (const value of Object.values(inputs)) gatherPromptRefs(value, prompt, refs);
+        for (const ref of refs) {
+            if (!keep.has(ref)) stack.push(ref);
+        }
+    }
+    if (!keep.size) return null;
+    const subset = {};
+    for (const id of keep) subset[id] = prompt[id];
+    return subset;
+}
+
+// 只跑到预览节点：ComfyUI 的部分执行要求 target 是输出节点，
+// 所以这里直接拿预览节点当出口，下游的模型/采样不会启动。
+async function capturePreviewOutputs(node, previewNodes) {
+    if (!previewNodes.length) return false;
+    if (node.__h3PreviewCapture) return node.__h3PreviewCapture;
+    const task = (async () => {
+        // 图里还有报错节点时，整图校验一定会打回，别白排一次队。
+        if ((app.graph?._nodes || []).some((item) => item?.has_errors)) return false;
+        let output = null;
+        try {
+            const serialized = await app.graphToPrompt?.();
+            output = serialized?.output || null;
+        } catch {
+            return false;
+        }
+        if (!output) return false;
+        const targets = previewNodes.map((target) => String(target.id)).filter((id) => output[id]);
+        if (!targets.length) return false;
+        // 只提交「预览节点 + 上游」这一块，整图里的生成节点根本不进去。
+        const subset = previewPromptSubset(output, targets);
+        if (!subset) return false;
+        let promptId = "";
+        try {
+            // 直接打 /prompt，不走 api.queuePrompt：后者会重跑本插件
+            // 已经 patch 过的 graphToPrompt。
+            const response = await api.fetchApi("/prompt", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    prompt: subset,
+                    partial_execution_targets: targets,
+                    ...(api.clientId ? { client_id: api.clientId } : {}),
+                }),
+            });
+            const data = await response.json();
+            if (!response.ok || !data?.prompt_id) {
+                // 校验失败（缺节点、必填未连等）时安静降级，不打断优化。
+                console.warn(
+                    "[MiniMax H3] preview capture skipped:",
+                    data?.error?.message || data?.error || response.status,
+                );
+                return false;
+            }
+            promptId = String(data.prompt_id);
+        } catch {
+            return false;
+        }
+        const deadline = Date.now() + PREVIEW_CAPTURE_TIMEOUT_MS;
+        while (Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, PREVIEW_CAPTURE_POLL_MS));
+            try {
+                const response = await api.fetchApi(`/history/${promptId}`);
+                if (!response.ok) continue;
+                const history = await response.json();
+                const entry = history?.[promptId];
+                if (!entry) continue;
+                if (entry.status?.status_str === "error") return false;
+                if (entry.status?.completed !== true) continue;
+                return mergePreviewOutputs(entry.outputs, previewNodes);
+            } catch {
+                // 轮询抖动继续等，超时后按无图处理。
+            }
+        }
+        return false;
+    })();
+    node.__h3PreviewCapture = task;
+    try {
+        return await task;
+    } finally {
+        node.__h3PreviewCapture = null;
+    }
+}
+
+// 手动优化前调用：只处理“没有文件名、但有预览出口”的参考输入。
+async function ensurePreviewAssets(node) {
+    if (!previewEvidenceEnabled()) return false;
+    const pending = [];
+    for (const link of normalizeLinks(node)) {
+        const mediaType = String(link.media_type || "image").toLowerCase();
+        if (!PREVIEW_MEDIA_EXTENSIONS[mediaType]) continue;
+        const source = app.graph?.getNodeById?.(Number(link.source_id));
+        if (!source) continue;
+        if (sourceAssetDescriptor(source, mediaType)) continue;
+        const candidates = previewOutputTargets(source, Number(link.source_slot) || 0)
+            .filter((target) => {
+                const images = previewOutputImages(target);
+                // 从没跑过时没有产物，不能因为“现在没有”就放弃；有产物则要求类型对得上。
+                return images.length === 0 || Boolean(pickPreviewImage(target, mediaType));
+            });
+        if (!candidates.length) continue;
+        if (previewUpstreamCount(source) > PREVIEW_CAPTURE_MAX_UPSTREAM) continue;
+        const fingerprint = previewUpstreamFingerprint(source);
+        if (candidates.some((target) => target.__h3PreviewSignature === fingerprint)) continue;
+        pending.push({ candidates, fingerprint });
+    }
+    if (!pending.length) return false;
+    const previewNodes = [];
+    for (const item of pending) {
+        for (const target of item.candidates) {
+            if (!previewNodes.includes(target)) previewNodes.push(target);
+        }
+    }
+    const captured = await capturePreviewOutputs(node, previewNodes);
+    if (!captured) return false;
+    for (const item of pending) {
+        for (const target of item.candidates) target.__h3PreviewSignature = item.fingerprint;
+    }
+    return true;
 }
 
 function promptOptimizerResources(node) {
@@ -7561,11 +7946,16 @@ function promptOptimizerResources(node) {
         counts[type] = (counts[type] || 0) + 1;
         const ordinal = counts[type];
         const source = app.graph?.getNodeById?.(Number(link.source_id));
+        // 直连节点没有文件名（中间夹了处理节点）时，退回下游预览节点落盘的那张图。
+        const direct = sourceAssetDescriptor(source, type);
+        const preview = direct || !previewEvidenceEnabled()
+            ? null
+            : previewOutputAsset(source, Number(link.source_slot) || 0, type);
         return {
             type,
             tag: promptMentionTag(type, ordinal),
-            name: sourceFilename(source, type) || sourceLabel(source),
-            asset: sourceAssetDescriptor(source, type),
+            name: sourceFilename(source, type) || preview?.asset?.filename || sourceLabel(source),
+            asset: direct || preview?.asset || null,
         };
     });
 }
@@ -7663,7 +8053,7 @@ async function optimizePromptFromEditor(node) {
     const currentPrompt = promptTextForOptimizer(node);
     const sourcePrompt = activeSlotOriginalText(node);
     if (!sourcePrompt.trim()) return;
-    const resources = promptOptimizerResources(node);
+    let resources = promptOptimizerResources(node);
     const mediaCounts = { image: 0, video: 0, audio: 0 };
     resources.forEach((item) => { mediaCounts[item.type] = (mediaCounts[item.type] || 0) + 1; });
     const requestMode = canonicalOption("mode", getWidgetValue(node, "mode", MODE_IMAGE));
@@ -7679,6 +8069,18 @@ async function optimizePromptFromEditor(node) {
     setPromptOptimizerStatus(node, "loading");
     syncPromptOptimizerButton(node);
     try {
+        // 参考输入接在处理节点后面时，先让链上的预览节点产出这一版结果；
+        // 取不到就按无图继续优化，不阻断。
+        try {
+            await ensurePreviewAssets(node);
+        } catch {
+            // 预览产物不可用时维持原有行为。
+        }
+        resources = promptOptimizerResources(node);
+        mediaCounts.image = 0;
+        mediaCounts.video = 0;
+        mediaCounts.audio = 0;
+        resources.forEach((item) => { mediaCounts[item.type] = (mediaCounts[item.type] || 0) + 1; });
         if (selectedVideoSegmented) {
             const duration = await readSelectedVideoDurationSeconds(node);
             selectedVideoPlan = selectedVideoSegmentDurationPlan(node, duration);
