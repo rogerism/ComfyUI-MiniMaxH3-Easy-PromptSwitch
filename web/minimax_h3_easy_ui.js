@@ -34,7 +34,7 @@ const PROMPT_SOURCE_PROP = "minimax_h3_prompt_active_source";
 const PROMPT_OPTIMIZED_DOC_PROP = "minimax_h3_prompt_optimized_doc";
 const PROMPT_SOURCE_ORIGINAL = "original";
 const PROMPT_SOURCE_OPTIMIZED = "optimized";
-const MAX_PROMPT_SLOTS = 16;
+const MAX_PROMPT_SLOTS = 20;
 const PROMPT_OPTIMIZER_SETTINGS_ENDPOINT = "/minimax_h3_easy/prompt_optimizer_settings";
 const PROMPT_OPTIMIZER_SETTINGS_DEFAULTS = Object.freeze({
     api_format: "openai",
@@ -5600,6 +5600,27 @@ function slotDisplayName(node, slot) {
     return `${TEXT.slotDefaultName}${index >= 0 ? index + 1 : 1}`;
 }
 
+// 把某个槽位挪到 dropIndex 指的缝上（dropIndex 是"重排前"的下标，0..n，n = 插到末尾）。
+// 只动顺序、不动激活槽：激活槽是按 id 找的，所以编辑器内容不用重载，也绝不会串槽。
+function movePromptSlot(node, slotId, dropIndex) {
+    const slots = promptSlots(node);
+    if (!slots || slots.length < 2) return;
+    const from = slots.findIndex((slot) => Number(slot?.id) === Number(slotId));
+    if (from < 0) return;
+    // 插回自己前面 / 自己后面那条缝 = 原地不动。
+    if (dropIndex === from || dropIndex === from + 1) return;
+    const target = dropIndex > from ? dropIndex - 1 : dropIndex;
+    if (target < 0 || target >= slots.length || target === from) return;
+    const [moved] = slots.splice(from, 1);
+    slots.splice(target, 0, moved);
+    // 默认槽名（槽 1/2/3…）是按下标取的，顺序一变整条工具条都得重画。
+    syncPromptSourceButton(node);
+    node.setDirtyCanvas?.(true, true);
+    app.graph?.setDirtyCanvas?.(true, true);
+    // 顺序属于工作流状态，必须让图谱记一笔，否则存盘/撤销都拿不到新顺序。
+    app.graph?.change?.();
+}
+
 // 槽位 hover 浮窗，替代原生 title 提示（原生 tooltip 延迟长、样式不可控，深色主题下很突兀）。
 // 浮窗嵌在 .h3-prompt-editor-tools 里做绝对定位，和删除角标同一层级：脚本 DOM 跟着节点
 // 一起被画布缩放，字号观感才和按钮一致。挂在槽位组内会被它的 overflow 裁掉。
@@ -5619,6 +5640,58 @@ const PROMPT_SLOT_TIP_ROW_GAP = 4;
 const PROMPT_SLOT_TIP_HIDE_DELAY = 200;
 // 删除按钮点了第一下之后的待确认时长，超时自动还原。
 const PROMPT_SLOT_TIP_CONFIRM_DELAY = 2600;
+
+// 槽位拖拽排序（2026-12-13）：按住数字段横向拖动，光标指出会插进哪条缝，松手即落位。
+// 状态放模块级——同一时刻只可能有一个指针在拖，挂在节点上反而要额外处理"拖到一半节点被删"。
+const promptSlotDragState = {
+    pending: false,      // 按下了，但位移还没过阈值（此刻仍算普通点击）
+    active: false,       // 已越过阈值，真的在拖
+    justDragged: false,  // 刚拖完：紧随其后的那次 click 必须吞掉，否则会误切到指针底下的槽
+    node: null,
+    button: null,
+    group: null,
+    pointerId: 0,
+    slotId: 0,
+    fromIndex: -1,
+    dropIndex: -1,
+    startX: 0,
+    lastX: 0,
+    lastY: 0,
+    raf: 0,
+    clearTimer: 0,
+};
+// 横向位移超过这个像素数才升级成拖动，否则保持"点一下切槽"的原手感（槽位格只有 17px 宽）。
+const SLOT_DRAG_THRESHOLD = 4;
+// 拖到槽位条左右边缘这么近时自动横向滚动：20 槽溢出时不然拖不到看不见的那几格。
+const SLOT_DRAG_EDGE_BAND = 14;
+const SLOT_DRAG_EDGE_STEP = 9;
+// 松手后多久之内把那记 click 当成拖动的尾巴吞掉（按钮已被重建，click 可能落到新按钮上）。
+const SLOT_DRAG_CLICK_GUARD_MS = 400;
+// 松手落位后的移位过渡时长：重排是整条重画、新按钮一帧到位，不补这段就"看不见换位"。
+const SLOT_REFLOW_MS = 240;
+// 序号翻动的时长。被拖那格的数值步进仍等位移走完再开始（先滑到位、再一个个跳），
+// 被它推开的格子则是"边被推开边翻号"（2026-12-13 用户要求：数字变化的时机抬到和推开动画同时）。
+const SLOT_ROLL_MS = 190;
+// 数值步进：总时长 = 步数 × 单步时长，不封顶也不均摊，每步停留恒定。
+// 10 步以内每步 60ms（≈3~4 帧，刚好越过"一帧跳两个数"的闪烁线）；
+// 超过 10 步降到每步 50ms，免得 19 步要跨 1.1 秒太久（19 步 = 950ms）。
+const SLOT_ROLL_STEP_MS = 60;
+const SLOT_ROLL_FAST_STEP_MS = 50;
+const SLOT_ROLL_FAST_FROM = 10;
+// finish：半路被打断时把格子收回终点号（数值步进专用），免得那一格停在"中间值"上。
+const promptSlotRollState = { timer: 0, raf: 0, finish: null };
+// ─── [实验] 拖动时让槽名浮窗挂在插入光标上（2026-12-13，试完再决定去留）────────
+// 关掉只需把这里改成 false；整段（本组常量 + promptSlotDragTip* 三个函数 + CSS 的
+// .h3-prompt-slot-tip.is-following 两条规则）可整体删除，拖拽排序本身不受影响。
+const SLOT_DRAG_TIP_FOLLOW = true;
+// 浮窗底边与插入光标的垂直间距（4px 箭头 + 一条缝），按画布缩放后使用。
+const SLOT_DRAG_TIP_GAP = 6;
+// 浮窗**不跟指针走**，而是挂在插入光标（那条 2px 青绿竖线）上：指针在整条槽位条上怎么晃，
+// 只要插入点没换缝，浮窗就一动不动 —— 等于把它做成了光标自身的一部分。
+// lockedTop：y 轴在拿起来时定一次（贴在槽位条上方那句高度），之后完全不动。
+// scale：画布缩放系数，见 promptSlotDragTipScale。
+const promptSlotDragTipState = { element: null, lockedTop: null, scale: 1 };
+// ─── [实验] 结束 ──────────────────────────────────────────────────────────
 
 // 浮窗宽度跟着标题长度走（不塞测量节点，按字符宽度估算：全角算一个字宽，半角约 0.6）。
 function promptSlotTipTextWidth(text) {
@@ -5838,32 +5911,41 @@ function renderPromptSlotTipEditor(tip, options) {
         tip.style.width = `${promptSlotTipWidth(input.value || input.placeholder, options)}px`;
     };
     applyWidth();
-    input.addEventListener("pointerdown", (event) => event.stopPropagation());
-    input.addEventListener("click", (event) => event.stopPropagation());
-    // 边打字边撑宽度（位置也跟着重算，箭头始终指着原按钮）。
-    input.addEventListener("input", () => {
-        applyWidth();
-        if (promptSlotTipState.anchor) {
-            positionPromptSlotTip(tip, promptSlotTipState.anchor, promptSlotTipHost(promptSlotTipState.anchor));
-        }
-    });
-    input.addEventListener("keydown", (event) => {
-        event.stopPropagation();
-        if (event.key === "Enter") {
-            event.preventDefault();
-            input.blur();
-        } else if (event.key === "Escape") {
-            event.preventDefault();
-            input.value = String(options.name || "");
-            input.dataset.h3Cancelled = "1";
-            input.blur();
-        }
-    });
-    input.addEventListener("blur", () => {
-        const cancelled = input.dataset.h3Cancelled === "1";
-        hidePromptSlotTip();
-        if (!cancelled) commitSlotName(options.node, input.value, options.slotId);
-    });
+    // preview：只借这套外观（拖动时跟随光标的槽名浮窗），不参与改名 ——
+    // 输入框只读且不绑任何事件，否则拖动尾巴那记 click / 失焦会顺手提交一次改名。
+    const preview = Boolean(options.preview);
+    if (preview) {
+        input.readOnly = true;
+        input.tabIndex = -1;
+        input.setAttribute("aria-hidden", "true");
+    } else {
+        input.addEventListener("pointerdown", (event) => event.stopPropagation());
+        input.addEventListener("click", (event) => event.stopPropagation());
+        // 边打字边撑宽度（位置也跟着重算，箭头始终指着原按钮）。
+        input.addEventListener("input", () => {
+            applyWidth();
+            if (promptSlotTipState.anchor) {
+                positionPromptSlotTip(tip, promptSlotTipState.anchor, promptSlotTipHost(promptSlotTipState.anchor));
+            }
+        });
+        input.addEventListener("keydown", (event) => {
+            event.stopPropagation();
+            if (event.key === "Enter") {
+                event.preventDefault();
+                input.blur();
+            } else if (event.key === "Escape") {
+                event.preventDefault();
+                input.value = String(options.name || "");
+                input.dataset.h3Cancelled = "1";
+                input.blur();
+            }
+        });
+        input.addEventListener("blur", () => {
+            const cancelled = input.dataset.h3Cancelled === "1";
+            hidePromptSlotTip();
+            if (!cancelled) commitSlotName(options.node, input.value, options.slotId);
+        });
+    }
 
     row.append(input);
     // 只有一个槽时没有删除钮，序号格右边直接就是名字，宽度算式中也少一格。
@@ -5874,21 +5956,25 @@ function renderPromptSlotTipEditor(tip, options) {
         remove.append(promptSlotTipRemoveIcon(), promptSlotTipRemoveLabel());
         remove.dataset.h3Armed = "";
         remove.setAttribute("aria-label", TEXT.slotRemove);
-        remove.addEventListener("pointerdown", (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-        });
-        remove.addEventListener("click", (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            if (remove.dataset.h3Armed === "1") {
-                resetPromptSlotTipRemove(tip);
-                hidePromptSlotTip();
-                removePromptSlot(options.node, options.slotId);
-                return;
-            }
-            armPromptSlotTipRemove(tip, remove);
-        });
+        // preview 时删除钮只当装饰保留：宽度算法里本来就给它留了一格，
+        // 拿掉反而比悬停浮窗窄，就"不是一模一样"了；事件一律不绑，点也点不到（父级 pointer-events:none）。
+        if (!preview) {
+            remove.addEventListener("pointerdown", (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+            });
+            remove.addEventListener("click", (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                if (remove.dataset.h3Armed === "1") {
+                    resetPromptSlotTipRemove(tip);
+                    hidePromptSlotTip();
+                    removePromptSlot(options.node, options.slotId);
+                    return;
+                }
+                armPromptSlotTipRemove(tip, remove);
+            });
+        }
         row.append(remove);
     }
     tip.append(row);
@@ -6036,11 +6122,525 @@ function bindPromptSlotTip(button, primary, secondary, options) {
     button.__h3TipBound = true;
     button.addEventListener("pointerenter", () => {
         clearPromptSlotTipTimer();
+        // 拖动排序时指针会一路扫过别的槽位：浮窗一律不弹，否则会跟着拖动乱闪、还挡住光标。
+        if (promptSlotDragState.active) return;
         showPromptSlotTipFor(button);
     });
     button.addEventListener("pointerleave", scheduleHidePromptSlotTip);
     button.addEventListener("pointerdown", hidePromptSlotTip);
 }
+
+function slotDragSegments(group) {
+    return Array.from(group?.querySelectorAll?.(".h3-prompt-slot-segment") || []);
+}
+
+function clearPromptSlotDropMarks(group) {
+    slotDragSegments(group).forEach((button) => {
+        button.classList.remove("is-drop-before", "is-drop-after", "is-drop-home");
+    });
+}
+
+// 指针落在哪条缝上：从左往右比每格的中线，第一个中线在指针右边的就是插入点。
+// 只比横坐标——拖出槽位条（拖到编辑器里）也能照常定位，手感更像"拿起来放"。
+function promptSlotDropIndex(group, clientX) {
+    const buttons = slotDragSegments(group);
+    for (let index = 0; index < buttons.length; index += 1) {
+        const rect = buttons[index].getBoundingClientRect?.();
+        if (!rect) continue;
+        if (clientX < rect.left + rect.width / 2) return index;
+    }
+    return buttons.length;
+}
+
+// 光标只画"真的会改变顺序"的那条缝：插回自己前面/后面等于没动，那两处不画光标，
+// 改成让原位那格恢复原尺寸并高亮 —— 一眼就知道"松手不会移动"。
+// 注意：原位的 scale 是绕中心缩的，中线不动，所以这条判定不会被缩小后的矩形带偏。
+function updatePromptSlotDropMark() {
+    const state = promptSlotDragState;
+    if (!state.active || !state.group) return;
+    clearPromptSlotDropMarks(state.group);
+    const index = promptSlotDropIndex(state.group, state.lastX);
+    state.dropIndex = index;
+    const buttons = slotDragSegments(state.group);
+    if (!buttons.length) return;
+    // 浮窗挂在插入光标上，光标算在哪儿浮窗就在哪儿：同一次调用里一起更新，不会各算各的。
+    promptSlotDragTipPlace(state.group, index, buttons);
+    if (index === state.fromIndex || index === state.fromIndex + 1) {
+        state.button?.classList.add("is-drop-home");
+        return;
+    }
+    if (index >= buttons.length) buttons[buttons.length - 1].classList.add("is-drop-after");
+    else buttons[index].classList.add("is-drop-before");
+}
+
+function promptSlotDragEdgeStep() {
+    const state = promptSlotDragState;
+    const group = state.group;
+    if (!group) return 0;
+    // 没溢出就没什么可滚的（14 槽以内整条都在视口里）。
+    if (!(group.scrollWidth > group.clientWidth + 1)) return 0;
+    const rect = group.getBoundingClientRect?.();
+    if (!rect) return 0;
+    if (state.lastX < rect.left + SLOT_DRAG_EDGE_BAND) return -SLOT_DRAG_EDGE_STEP;
+    if (state.lastX > rect.right - SLOT_DRAG_EDGE_BAND) return SLOT_DRAG_EDGE_STEP;
+    return 0;
+}
+
+// 贴边自动横滚：滚完要用同一个 clientX 重算插入点，否则光标会停在滚走前的位置。
+function promptSlotDragScrollTick() {
+    const state = promptSlotDragState;
+    state.raf = 0;
+    if (!state.active || !state.group) return;
+    const step = promptSlotDragEdgeStep();
+    if (!step) return;
+    const before = state.group.scrollLeft;
+    state.group.scrollLeft = before + step;
+    // 已经顶到两端就停下，别让 rAF 空转（指针不动时不会有人再叫醒它）。
+    if (state.group.scrollLeft === before) return;
+    updatePromptSlotDropMark();
+    state.raf = globalThis.requestAnimationFrame?.(promptSlotDragScrollTick) || 0;
+}
+
+function startPromptSlotDragScroll() {
+    const state = promptSlotDragState;
+    if (state.raf || !promptSlotDragEdgeStep()) return;
+    state.raf = globalThis.requestAnimationFrame?.(promptSlotDragScrollTick) || 0;
+}
+
+function detachPromptSlotDragListeners() {
+    globalThis.document?.removeEventListener?.("pointermove", onPromptSlotDragMove, true);
+    globalThis.document?.removeEventListener?.("pointerup", onPromptSlotDragEnd, true);
+    globalThis.document?.removeEventListener?.("pointercancel", onPromptSlotDragCancel, true);
+}
+
+function finishPromptSlotDrag() {
+    const state = promptSlotDragState;
+    detachPromptSlotDragListeners();
+    if (state.raf) {
+        globalThis.cancelAnimationFrame?.(state.raf);
+        state.raf = 0;
+    }
+    promptSlotDragTipUnmount();
+    state.button?.classList.remove("is-dragging");
+    clearPromptSlotDropMarks(state.group);
+    state.group?.classList.remove("is-reordering");
+    state.pending = false;
+    state.active = false;
+    state.node = null;
+    state.button = null;
+    state.group = null;
+    state.pointerId = 0;
+    state.slotId = 0;
+    state.fromIndex = -1;
+    state.dropIndex = -1;
+}
+
+function onPromptSlotDragMove(event) {
+    const state = promptSlotDragState;
+    if (!state.pending || event.pointerId !== state.pointerId) return;
+    // 槽位条被别处重建过（切槽、保存回写、新增槽）：手里这格已经不在 DOM 上，收工。
+    if (!state.group?.isConnected || !state.button?.isConnected) {
+        finishPromptSlotDrag();
+        return;
+    }
+    state.lastX = event.clientX;
+    state.lastY = event.clientY;
+    if (!state.active) {
+        if (Math.abs(event.clientX - state.startX) < SLOT_DRAG_THRESHOLD) return;
+        state.active = true;
+        state.button.classList.add("is-dragging");
+        state.group.classList.add("is-reordering");
+        hidePromptSlotTip();
+        // [实验] 拿起来的同时挂出槽名浮窗（位置由插入光标决定，见 promptSlotDragTipPlace）。
+        promptSlotDragTipMount(state.node, state.slotId);
+        try {
+            // 抓住指针：拖出按钮、拖出节点都能继续收到移动与松开。
+            state.button.setPointerCapture?.(event.pointerId);
+        } catch {
+            // 捕获失败也不影响功能 —— document 捕获阶段的监听照样能收到事件。
+        }
+    }
+    updatePromptSlotDropMark();
+    startPromptSlotDragScroll();
+}
+
+function onPromptSlotDragEnd(event) {
+    const state = promptSlotDragState;
+    if (!state.pending || event.pointerId !== state.pointerId) return;
+    const moved = state.active;
+    const node = state.node;
+    const slotId = state.slotId;
+    const dropIndex = state.dropIndex;
+    const button = state.button;
+    // 重排会整条重画，位置信息必须在重画前落袋（按 slotId 记，重画后下标已变）。
+    const reflowFrom = moved ? capturePromptSlotOffsets(state.group) : null;
+    try {
+        button?.releasePointerCapture?.(event.pointerId);
+    } catch {
+        // 没捕获成功时释放会抛，忽略。
+    }
+    finishPromptSlotDrag();
+    // 没越过阈值 = 普通点击，交给 click 去切槽。
+    if (!moved) return;
+    // 拖完松手：浏览器紧接着派发的那记 click 属于这次拖动，先标记好让 click 吞掉。
+    state.justDragged = true;
+    if (state.clearTimer) globalThis.clearTimeout(state.clearTimer);
+    state.clearTimer = globalThis.setTimeout(() => {
+        state.clearTimer = 0;
+        state.justDragged = false;
+    }, SLOT_DRAG_CLICK_GUARD_MS);
+    if (node && dropIndex >= 0) movePromptSlot(node, slotId, dropIndex);
+    // 落位后补一段位移动画：不然"松手 = 一帧换好"，看不出谁挪到了哪儿。
+    if (reflowFrom) animatePromptSlotReflow(node?.__h3PromptSlotSwitch, reflowFrom, slotId);
+}
+
+function onPromptSlotDragCancel(event) {
+    const state = promptSlotDragState;
+    if (!state.pending || event.pointerId !== state.pointerId) return;
+    finishPromptSlotDrag();
+}
+
+// 按下数字段：先只登记。位移过阈值才升级成拖动，单击（没动）仍然走 togglePromptSlot。
+function beginPromptSlotDrag(node, event, button, slotId, index) {
+    if (event.button !== 0) return;
+    const state = promptSlotDragState;
+    // 上一轮翻号还没走完就又拖起来：先把定时器撤掉（否则它会在旧节点上翻一轮）。
+    cancelPromptSlotRoll();
+    if (state.clearTimer) {
+        globalThis.clearTimeout(state.clearTimer);
+        state.clearTimer = 0;
+    }
+    // 上一次没收到 pointerup 的残留（例如拖出窗口松手）先清掉，免得监听器叠起来。
+    finishPromptSlotDrag();
+    state.pending = true;
+    state.justDragged = false;
+    state.node = node;
+    state.button = button;
+    state.group = node?.__h3PromptSlotSwitch || button?.parentElement || null;
+    state.pointerId = event.pointerId;
+    state.slotId = Number(slotId);
+    state.fromIndex = index;
+    state.dropIndex = index;
+    state.startX = event.clientX;
+    state.lastX = event.clientX;
+    state.lastY = event.clientY;
+    globalThis.document?.addEventListener?.("pointermove", onPromptSlotDragMove, true);
+    globalThis.document?.addEventListener?.("pointerup", onPromptSlotDragEnd, true);
+    globalThis.document?.addEventListener?.("pointercancel", onPromptSlotDragCancel, true);
+}
+
+// 拖动尾巴上的那记 click：吃掉一次就复位，正常的点击不受影响。
+function promptSlotDragConsumeClick() {
+    if (!promptSlotDragState.justDragged) return false;
+    promptSlotDragState.justDragged = false;
+    return true;
+}
+
+// 记下重排前每格的位置**和序号**（按 slotId，不信下标——重排后下标全变了）。
+// 用 offsetLeft 而不是 getBoundingClientRect：读的是布局位置，不受"被拖那格 scale(.84)"
+// 和槽位条内部横滚的影响，前后两次才有可比性。
+function capturePromptSlotOffsets(group) {
+    const offsets = new Map();
+    slotDragSegments(group).forEach((button, position) => {
+        const key = String(button.dataset?.slotId ?? "");
+        if (key) offsets.set(key, { left: button.offsetLeft, index: position });
+    });
+    return offsets;
+}
+
+function cancelPromptSlotRoll() {
+    if (promptSlotRollState.timer) {
+        globalThis.clearTimeout(promptSlotRollState.timer);
+        promptSlotRollState.timer = 0;
+    }
+    if (promptSlotRollState.raf) {
+        (globalThis.cancelAnimationFrame || globalThis.clearTimeout)(promptSlotRollState.raf);
+        promptSlotRollState.raf = 0;
+    }
+    // 数值步进走到一半被打断（又拖起来 / 又落位）：把它收回到终点号，别停在中间值上。
+    const finish = promptSlotRollState.finish;
+    promptSlotRollState.finish = null;
+    finish?.();
+}
+
+// 直接把格子上的数字写成指定值（不带动画）：位移开始前把序号摆回"它还站在哪儿"的那个号。
+function setPromptSlotLabel(button, value) {
+    const label = button?.querySelector?.(".h3-prompt-slot-segment-label");
+    if (!label) return;
+    label.classList.remove("is-rolling");
+    label.textContent = String(value);
+}
+
+// 数值步进：只给"被拖的那一格"用 —— 10 → 5 就是 10、9、8、7、6、5 一个个数跳过去，
+// 不是在两位号之间上下滚。被它推开的格子仍走上面的两行翻号（用户要求先不动那边）。
+// 【宽度】和两行翻号同一套契约：隐藏占位盒写终点号负责撑宽度，正在跳的数字绝对定位叠在上面、
+// 不参与排版 —— 于是跳号期间这一格就是终点号的宽度，整条槽位条的总长不变。
+// 【溢出】占位盒按终点号定宽，反向（5 → 10）时终点号更宽，不吃亏；正向（10 → 5）头几步还是
+// 两位数，会比占位盒宽一点点 —— 所以数值模式放开 label 的 overflow（is-counting），
+// 宁可让数字多露两个像素，也不要把它裁成半个字。
+function countPromptSlotLabel(button, from, to) {
+    const label = button?.querySelector?.(".h3-prompt-slot-segment-label");
+    if (!label || from === to) return;
+    const total = Math.abs(to - from);
+    const dir = to > from ? 1 : -1;
+    // 每步停留恒定：10 步以内 60ms，超过 10 步降到 50ms（长跨度不至于拖太久）。
+    const duration = total * (total > SLOT_ROLL_FAST_FROM ? SLOT_ROLL_FAST_STEP_MS : SLOT_ROLL_STEP_MS);
+    const sizer = document.createElement("span");
+    sizer.className = "h3-prompt-slot-segment-roll-sizer";
+    sizer.textContent = String(to);
+    sizer.setAttribute("aria-hidden", "true");
+    const count = document.createElement("span");
+    count.className = "h3-prompt-slot-segment-count";
+    count.textContent = String(from);
+    label.classList.remove("is-rolling");
+    label.classList.add("is-counting");
+    label.textContent = "";
+    label.append(sizer, count);
+    // 帧驱动：按真实时间算进度，再换算成"已经跳过几个数" —— 高刷屏和 60Hz 都是同一段时长。
+    const raf = globalThis.requestAnimationFrame
+        ? (fn) => globalThis.requestAnimationFrame(fn)
+        : (fn) => globalThis.setTimeout(fn, 16);
+    const started = Date.now();
+    let shown = 0;
+    // 收尾 = 摘掉计数结构、落回纯文本终点号（也供 cancelPromptSlotRoll 打断时复用）。
+    const settle = () => {
+        if (promptSlotRollState.finish === settle) promptSlotRollState.finish = null;
+        label.classList.remove("is-counting");
+        label.textContent = String(to);
+    };
+    promptSlotRollState.finish = settle;
+    const tick = () => {
+        const progress = Math.min(Math.max(Date.now() - started, 0) / duration, 1);
+        const reached = Math.round(progress * total);
+        if (reached !== shown) {
+            shown = reached;
+            count.textContent = String(from + dir * reached);
+        }
+        if (progress < 1) {
+            promptSlotRollState.raf = raf(tick);
+            return;
+        }
+        promptSlotRollState.raf = 0;
+        settle();
+    };
+    tick();
+}
+
+// 序号翻动：两格数字排开、整体滑过一格 —— 原号在前、终点号在后，滑过去就把终点号顶进视口。
+// 【方向】dir = 数字的滑动方向：'left' / 'right' 走横向（两层左右排开），其余沿 y 轴向上。
+// 被推开的格子走横向，且方向由"它自己被往哪边推"决定（见 animatePromptSlotReflow）：
+// 格子往左滑 → 数字往右切，格子往右滑 → 数字往左切，像被推开的物体带出反方向的惯性。
+// 【宽度】两层数字**都不参与排版**（绝对定位叠在同一个行盒上），真正撑出这一格宽度的是
+// 一个隐藏的"终点号"占位 —— 于是翻号期间这一格就是终点号的宽度，而不是"两层里更宽的那个"。
+// 早先两层是普通块级堆叠，12→3 时这一格会先撑成两位数宽、翻完再缩回去，
+// 整条槽位条就跟着"变长又缩回"（槽位条总宽本该恒定：序号集合没变，只是换了位置）。
+// 步进用 -100%（= 一格）而不是 -50%：占位盒只有一格大，-100% 正好滑过一格，
+// 尺寸只由 --h3-slot-label-line 和终点号宽度两处控制，缩放/字号变了也不会错位。
+function rollPromptSlotLabel(button, from, to, dir) {
+    const label = button?.querySelector?.(".h3-prompt-slot-segment-label");
+    if (!label || from === to) return;
+    const horizontal = dir === "left" || dir === "right";
+    // 往左切 = [原号, 终点号] 从 0 滑到 -100%（终点号从右边顶进来）；
+    // 往右切 = [终点号, 原号] 从 -100% 滑回 0（先把原号顶进视口，再往右把终点号请出来）。
+    const order = horizontal && dir === "right" ? [to, from] : [from, to];
+    const roll = document.createElement("span");
+    roll.className = "h3-prompt-slot-segment-roll";
+    if (horizontal) roll.classList.add("is-x");
+    const sizer = document.createElement("span");
+    sizer.className = "h3-prompt-slot-segment-roll-sizer";
+    sizer.textContent = String(to);
+    sizer.setAttribute("aria-hidden", "true");
+    roll.append(sizer);
+    order.forEach((value, index) => {
+        const cell = document.createElement("span");
+        cell.className = "h3-prompt-slot-segment-roll-cell";
+        cell.textContent = String(value);
+        // 第二格排在下一格的位置上，靠 label 的 overflow:hidden 先裁掉，滑动时才露出来。
+        if (horizontal) cell.style.left = index ? "100%" : "0px";
+        else cell.style.top = index ? "var(--h3-slot-label-line)" : "0px";
+        roll.append(cell);
+    });
+    label.classList.add("is-rolling");
+    label.textContent = "";
+    label.append(roll);
+    // 起点先在"无过渡"下落定，再放开过渡：少了中间这次回流，浏览器会把两次写合并成一帧，直接跳号。
+    const axis = horizontal ? "X" : "Y";
+    const start = horizontal && dir === "right" ? -100 : 0;
+    const end = start === 0 ? -100 : 0;
+    roll.style.transition = "none";
+    roll.style.transform = `translate${axis}(${start}%)`;
+    void roll.offsetWidth;
+    roll.style.transition = `transform ${SLOT_ROLL_MS}ms cubic-bezier(.2,.72,.24,1)`;
+    roll.style.transform = `translate${axis}(${end}%)`;
+    roll.addEventListener("transitionend", () => {
+        label.classList.remove("is-rolling");
+        label.textContent = String(to);
+    }, { once: true });
+}
+
+// 松手落位的过渡（FLIP）：整条重画成新按钮，位移本来是一帧到位的，看不出"换位"。
+// 先把每格挪回旧位置（无过渡），强制回流落定，再放开过渡让它自己滑到新位置。
+// 【时机】两拨格子不一样（2026-12-13 用户分两次定）：
+//   · 被推开的格子 —— 翻号和"被推开"**同时**开始，边滑边滚，不必等位移结束；
+//   · 被拖起来的那格 —— 先滑到位（写回原号），到位后才开始数值步进（10,9,8…），
+//     它是全场焦点，先落位再变号才看得出"我把哪个搬到了哪儿"。
+function animatePromptSlotReflow(group, before, draggedSlotId) {
+    if (!before?.size) return;
+    cancelPromptSlotRoll();
+    const steps = [];
+    slotDragSegments(group).forEach((button, index) => {
+        const prev = before.get(String(button.dataset?.slotId ?? ""));
+        if (!prev) return;
+        const delta = prev.left - button.offsetLeft;
+        const changed = prev.index !== index;
+        // 位置和序号都没变 = 这一格原地没动，一点都不碰它（不白加内联样式）。
+        if (!delta && !changed) return;
+        if (changed) {
+            const step = String(button.dataset?.slotId ?? "") === String(draggedSlotId ?? "");
+            if (step) {
+                // 位移期间先显示原序号：它此刻正从旧位置滑向新位置，写着新号会像"穿错了衣服"。
+                setPromptSlotLabel(button, prev.index + 1);
+                steps.push({ button, from: prev.index + 1, to: index + 1 });
+            } else {
+                // 推开的格子当场开滚：和它自己这一段位移同一帧起步，滚号 190ms、位移 240ms，
+                // 数字先安定、位置随后停稳。
+                // 数字往哪边切 = 格子被往哪边推的**反方向**（delta > 0 说明旧位置在右边、
+                // 现在滑到了左边，即"被向左推"，那就让数字向右切）。
+                rollPromptSlotLabel(button, prev.index + 1, index + 1, delta < 0 ? "left" : "right");
+            }
+        }
+        if (!delta) return;
+        button.style.transition = "none";
+        button.style.transform = `translateX(${delta}px)`;
+        void button.offsetWidth;            // 让"起点"真的落定，否则下面这步不会产生过渡
+        button.style.transition = `transform ${SLOT_REFLOW_MS}ms cubic-bezier(.2,.72,.24,1)`;
+        button.style.transform = "";
+        button.addEventListener("transitionend", () => {
+            // 清掉内联样式，把 transform/transition 交还给 CSS（悬停、下次拖动都靠它）
+            button.style.transition = "";
+            button.style.transform = "";
+        }, { once: true });
+    });
+    // 只有被拖那格要等位移走完 —— 它走数值步进，两步之间隔着 SLOT_REFLOW_MS。
+    if (!steps.length) return;
+    promptSlotRollState.timer = globalThis.setTimeout(() => {
+        promptSlotRollState.timer = 0;
+        steps.forEach(({ button, from, to }) => countPromptSlotLabel(button, from, to));
+    }, SLOT_REFLOW_MS);
+}
+
+// ─── [实验] 拖动浮窗：挂载 / 摆位到插入光标 / 卸下 ──────────────────────────
+// **外观刻意和悬停浮窗走同一条渲染路径**（renderPromptSlotTipEditor：序号 + 名字 + 删除钮 +
+// 同一套 promptSlotTipWidth 宽度算法），所以字号、内边距、圆角、宽度、箭头全都一模一样，
+// 只有 preview:true 这点差别：不绑事件、input 只读，绝不是"另做了一个小气泡"。
+// 仍然单独一个元素而不是借用悬停浮窗：悬停浮窗的定位逻辑全绑在"按钮矩形 + 左右夹紧"上，
+// 让它挂到插入光标上会把两套坐标混在一起，出问题也难查。
+//
+// 【尺寸】悬停浮窗长在节点 DOM 里，跟着画布一起被 CSS 缩放；挂到 body 的 fixed 浮窗不缩放，
+// 于是"同样的 CSS px"在视觉上就比悬停浮窗小一圈（画布放大时尤其明显）。
+// 所以这里用和 positionPromptSlotTip 同一套算法（rect 宽 / offsetWidth）现场量出缩放系数，
+// 给浮窗补一个 scale() —— 外观才真的和 hover 一致，且不依赖任何框架内部变量。
+function promptSlotDragTipScale(group) {
+    const rect = group?.getBoundingClientRect?.();
+    const base = group?.offsetWidth || 0;
+    if (!rect || !base) return 1;
+    const scale = rect.width / base;
+    return Number.isFinite(scale) && scale > 0.05 ? scale : 1;
+}
+
+function promptSlotDragTipMount(node, slotId) {
+    if (!SLOT_DRAG_TIP_FOLLOW) return;
+    const slots = promptSlots(node) || [];
+    const index = slots.findIndex((item) => Number(item?.id) === Number(slotId));
+    if (index < 0) return;
+    const slot = slots[index];
+    let tip = promptSlotDragTipState.element;
+    if (!tip?.isConnected) {
+        tip = document.createElement("div");
+        tip.className = "h3-prompt-slot-tip is-fixed is-following";
+        tip.setAttribute("role", "tooltip");
+        tip.setAttribute("aria-hidden", "true");
+        document.body.append(tip);
+        promptSlotDragTipState.element = tip;
+    }
+    tip.classList.remove("is-below");
+    tip.textContent = "";
+    renderPromptSlotTipEditor(tip, {
+        node,
+        slotId: slot?.id,
+        name: String(slot?.name || ""),
+        placeholder: `${TEXT.slotDefaultName}${index + 1}`,
+        removable: slots.length > 1,
+        index: index + 1,
+        preview: true,
+    });
+    // 内容变了宽度也会变：缩放系数与 y 轴都得按新尺寸重算一次（每次拖动只算一次）。
+    promptSlotDragTipState.scale = promptSlotDragTipScale(promptSlotDragState.group);
+    promptSlotDragTipState.lockedTop = null;
+    tip.style.transform = `scale(${promptSlotDragTipState.scale})`;
+    tip.classList.add("is-visible");
+}
+
+// 插入光标的横坐标（屏幕 px）：插在某格前面就贴它的左缘，插在末尾就贴最后一格的右缘，
+// 和 CSS 里 is-drop-before::before / is-drop-after::after 的 ±1px 对得上。
+function promptSlotDragTipCaretX(index, buttons) {
+    if (!buttons?.length) return null;
+    const atEnd = index >= buttons.length;
+    const target = buttons[Math.min(Math.max(index, 0), buttons.length - 1)];
+    const rect = target?.getBoundingClientRect?.();
+    if (!rect) return null;
+    return atEnd ? rect.right + 1 : rect.left - 1;
+}
+
+// 浮窗是"插入光标的内容"：横向跟着光标（不是指针），纵向定死在槽位条上方那句高度。
+// 指针在同一格内部、同一格左右半边之间来回晃时，插入点没变 → 浮窗一格都不动。
+function promptSlotDragTipPlace(group, index, buttons) {
+    const tip = promptSlotDragTipState.element;
+    if (!tip?.isConnected || !tip.classList.contains("is-visible")) return;
+    const caretX = promptSlotDragTipCaretX(index, buttons);
+    if (caretX == null) return;
+    const scale = promptSlotDragTipState.scale || 1;
+    // offsetWidth/Height 是缩放前的布局尺寸，夹进视口要用它的视觉尺寸。
+    const rawWidth = tip.offsetWidth || 0;
+    const width = rawWidth * scale;
+    const height = (tip.offsetHeight || 0) * scale;
+    const gap = SLOT_DRAG_TIP_GAP * scale;
+    const viewW = globalThis.innerWidth || 0;
+    const viewH = globalThis.innerHeight || 0;
+    if (promptSlotDragTipState.lockedTop == null) {
+        const bar = group?.getBoundingClientRect?.();
+        // 竖向上方塞不下（节点贴着窗口顶）才翻到槽位条下面，此时箭头朝上。
+        let top = bar ? bar.top - height - gap : 6;
+        if (top < 6) {
+            top = (bar ? bar.bottom : 0) + gap;
+            tip.classList.add("is-below");
+        } else {
+            tip.classList.remove("is-below");
+        }
+        if (viewH && top + height > viewH - 6) top = Math.max(viewH - height - 6, 6);
+        promptSlotDragTipState.lockedTop = Math.round(top);
+    }
+    // 水平居中于插入光标再夹进视口；箭头指回光标，被夹到边上时箭头也跟着偏。
+    let left = caretX - width / 2;
+    if (viewW) left = Math.min(left, viewW - width - 6);
+    left = Math.max(left, 6);
+    // 夹紧算的是屏幕 px，--h3-tip-arrow-x 吃的是浮窗自己的（缩放前）px，所以要除回 scale。
+    const arrowX = Math.min(Math.max((caretX - left) / scale, 10), Math.max(rawWidth - 10, 10));
+    tip.style.left = `${Math.round(left)}px`;
+    tip.style.top = `${promptSlotDragTipState.lockedTop}px`;
+    tip.style.setProperty("--h3-tip-arrow-x", `${Math.round(arrowX)}px`);
+}
+
+function promptSlotDragTipUnmount() {
+    const tip = promptSlotDragTipState.element;
+    if (!tip) return;
+    tip.classList.remove("is-visible");
+    promptSlotDragTipState.lockedTop = null;
+    // 元素留着复用（下次拖动只改字），先挪出视口，免得淡出过程中停在原位挡视线。
+    tip.style.left = "-9999px";
+    tip.style.top = "-9999px";
+}
+// ─── [实验] 结束 ──────────────────────────────────────────────────────────
 
 function syncSlotNameButton(node) {
     const nameGroup = node?.__h3PromptSlotNameGroup;
@@ -6148,6 +6748,8 @@ function syncPromptSourceButton(node) {
         nameGroup.addEventListener("click", (event) => {
             event.preventDefault();
             event.stopPropagation();
+            // 拖完松手顺带的那记 click 不能顺手把改名框打开（指针常正好停在这一格上）。
+            if (promptSlotDragConsumeClick()) return;
             beginSlotNameEdit(node);
         });
         slotGroup.append(nameGroup);
@@ -6182,10 +6784,14 @@ function syncPromptSourceButton(node) {
         button.addEventListener("pointerdown", (event) => {
             event.preventDefault();
             event.stopPropagation();
+            // 拖拽排序的起点：按下只做登记，横向移动过阈值才真的进拖动。
+            beginPromptSlotDrag(node, event, button, slot?.id, index);
         });
         button.addEventListener("click", (event) => {
             event.preventDefault();
             event.stopPropagation();
+            // 刚拖完松手带出来的那记 click 是拖动的尾巴，吞掉，不然会切到指针底下的槽。
+            if (promptSlotDragConsumeClick()) return;
             if (!active) togglePromptSlot(node, Number(slot?.id));
         });
         slotGroup.append(button);
@@ -6206,6 +6812,8 @@ function syncPromptSourceButton(node) {
     addButton.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopPropagation();
+        // 拖到最右端松手时指针常压在加号上：那记 click 属于拖动，别顺势多开一个槽。
+        if (promptSlotDragConsumeClick()) return;
         if (canAdd) addPromptSlot(node);
     });
     slotGroup.append(addButton);
@@ -6229,6 +6837,8 @@ function syncPromptSourceButton(node) {
         button.addEventListener("click", (event) => {
             event.preventDefault();
             event.stopPropagation();
+            // 拖到最右端松手可能正好落在这组上：别把那记 click 当成切换原文/优化后。
+            if (promptSlotDragConsumeClick()) return;
             if (!active) togglePromptSource(node, sourceKey);
         });
         sourceGroup.append(button);
@@ -7753,6 +8363,8 @@ function ensurePromptEditor(node) {
     viewButton.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopPropagation();
+        // 槽位拖到最左端松手可能落在这颗按钮上：别当成"切换视图"。
+        if (promptSlotDragConsumeClick()) return;
         togglePromptView(node);
     });
     const optimizeButton = document.createElement("button");
@@ -7766,6 +8378,8 @@ function ensurePromptEditor(node) {
     optimizeButton.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopPropagation();
+        // 拖到最左端松手（指针压在这颗 ✦ 上）绝不能顺手发起一次优化。
+        if (promptSlotDragConsumeClick()) return;
         optimizePromptFromEditor(node);
     });
     editorTools.append(slotSwitch, sourceSwitch, optimizeButton, viewButton);
@@ -10280,7 +10894,7 @@ function install() {
         display: inline-flex; align-items: center; padding: 1px; border: 1px solid rgba(255,255,255,.12); border-radius: 5px;
         background: rgba(14,16,20,.75); box-shadow: 0 1px 3px rgba(0,0,0,.32); user-select: none;
       }
-      /* 槽位上限 16，多到超出节点宽度时横向滚动兜住。
+      /* 槽位上限 20，多到超出节点宽度时横向滚动兜住。
          内边距只留 1px：删除入口已经移到浮窗右上角，不再需要给按钮内的角标留裁剪余量，
          槽位组和旁边「原文/优化后」组才是等高的一条。 */
       .h3-prompt-slot-switch {
@@ -10294,7 +10908,8 @@ function install() {
         box-sizing: border-box; /* 17px 含边框；顶 1.5 底 0 → 8.5px 字的行盒中心 9.25，比盒中心低 0.25px（2px 偏低、对称 1px 偏高、1px 略高，再收 0.5） */
         background: transparent; color: rgba(255,255,255,.92); opacity: .5; cursor: pointer; user-select: none;
         font: 600 8.5px/1 system-ui, "Segoe UI", sans-serif; letter-spacing: 0;
-        transition: opacity .12s ease, background-color .12s ease, border-color .12s ease, color .12s ease;
+        transition: opacity .12s ease, background-color .12s ease, border-color .12s ease, color .12s ease,
+                    transform .13s cubic-bezier(.2,.7,.3,1), box-shadow .13s ease;
       }
       .h3-prompt-slot-segment:hover, .h3-prompt-slot-add:hover, .h3-prompt-source-segment:hover,
       .h3-prompt-slot-segment:focus-visible, .h3-prompt-slot-add:focus-visible, .h3-prompt-source-segment:focus-visible {
@@ -10310,7 +10925,70 @@ function install() {
       }
       .h3-prompt-slot-segment.is-empty:not(.is-active), .h3-prompt-source-segment.is-empty:not(.is-active) { opacity: .4; }
       .h3-prompt-slot-segment.is-empty:hover, .h3-prompt-source-segment.is-empty:hover { opacity: .76; }
-      .h3-prompt-slot-segment-label { line-height: 1; }
+      /* 槽位段可以按住拖动排序：常态给 grab，拖动期间整条都 grabbing（指针常常不在被拖的那格上）。 */
+      .h3-prompt-slot-segment { cursor: grab; }
+      .h3-prompt-slot-switch.is-reordering, .h3-prompt-slot-switch.is-reordering .h3-prompt-slot-segment { cursor: grabbing; }
+      /* 被拿起来的那一格变成虚线空位、并小幅缩小一圈（缩的是渲染不改布局，
+         且绕中心缩放 → 中线位置不变，插入点判定不会因缩小而抖）。 */
+      .h3-prompt-slot-segment.is-dragging,
+      .h3-prompt-slot-segment.is-dragging.is-active,
+      .h3-prompt-slot-segment.is-dragging.is-empty {
+        opacity: .46; background: transparent; border-color: rgba(0,226,187,.42); border-style: dashed;
+        -webkit-backdrop-filter: none; backdrop-filter: none;
+        transform: scale(.84);
+      }
+      /* 落点回到原位（松手不会改变顺序）：恢复原尺寸 + 高亮，等于"松手就停在这儿"。
+         必须排在上面那条之后 —— 同权重靠后覆盖。 */
+      .h3-prompt-slot-segment.is-dragging.is-drop-home {
+        opacity: 1; transform: scale(1);
+        border-style: solid; border-color: rgba(0,226,187,.66);
+        background: rgba(0,226,187,.2);
+        box-shadow: 0 0 0 1px rgba(0,226,187,.16), 0 0 5px rgba(0,226,187,.26);
+      }
+      /* 插入位置光标：骑在两条槽位的缝上（左右各露 1px），2px 青绿竖条 + 一点辉光。
+         用伪元素而不是插一个占位节点 —— 槽位条会重排/横滚，多一个节点就要多养一份定位逻辑。 */
+      .h3-prompt-slot-segment.is-drop-before::before,
+      .h3-prompt-slot-segment.is-drop-after::after {
+        content: ""; position: absolute; top: 0; bottom: 0; width: 2px; border-radius: 1px; pointer-events: none;
+        background: rgba(0,226,187,.95); box-shadow: 0 0 4px rgba(0,226,187,.62);
+      }
+      .h3-prompt-slot-segment.is-drop-before::before { left: -1px; }
+      .h3-prompt-slot-segment.is-drop-after::after { right: -1px; }
+      /* 序号格：固定行高 + 裁掉溢出，才会有地方做"数字往上滚一格"（两行数字上下堆叠）。
+         不给 min-width —— 一位数/两位数的宽度差（约 2.4px）本来就在按钮上，硬撑齐会连带
+         把所有槽位加宽、把槽位条顶出节点。
+         行高只在这一处定义（--h3-slot-label-line），翻号的占位盒、两层数字都吃它。 */
+      .h3-prompt-slot-segment-label {
+        --h3-slot-label-line: 8.5px;
+        position: relative; display: inline-block; overflow: hidden;
+        height: var(--h3-slot-label-line); line-height: var(--h3-slot-label-line); text-align: center;
+      }
+      /* 翻号：占位盒（隐藏的终点号）负责撑宽度，两层数字绝对定位浮在上面、不参与排版 ——
+         否则 12→3 时这一格会先撑成两位数宽，整条槽位条跟着"变长又缩回"。 */
+      .h3-prompt-slot-segment-roll { display: block; position: relative; will-change: transform; }
+      .h3-prompt-slot-segment-roll-sizer {
+        display: block; height: var(--h3-slot-label-line); line-height: var(--h3-slot-label-line);
+        visibility: hidden;
+      }
+      .h3-prompt-slot-segment-roll-cell {
+        position: absolute; left: 0; right: 0; top: 0; height: var(--h3-slot-label-line);
+        line-height: var(--h3-slot-label-line); text-align: center;
+      }
+      /* 横向翻号（被推开的格子按"被往哪边推"决定数字往哪边切）：两层数字在 x 轴上左右排开，
+         各占一格宽（= 占位盒宽度 = 终点号宽度），靠 label 的 overflow:hidden 只露出当前那一格。
+         宽度契约和纵向完全一样 —— 宽度始终只由终点号决定，槽位条总长不变。
+         right 交还 auto 是为了让内联的 left:100% 生效（基础规则里 left/right 同时给会把格子拉开）。 */
+      .h3-prompt-slot-segment-roll.is-x > .h3-prompt-slot-segment-roll-cell {
+        right: auto; width: 100%; white-space: nowrap;
+      }
+      /* 数值步进（只有被拖那一格）：占位盒照样是隐藏的终点号撑宽度，跳动的数字绝对定位盖上去。
+         这里放宽 overflow —— 正向拖动（10→5）头几步仍是两位数，占位盒只有一位宽，
+         宁可让数字多露半像素也别裁掉（两行翻号才必须裁，它靠裁掉外面那行）。 */
+      .h3-prompt-slot-segment-label.is-counting { overflow: visible; }
+      .h3-prompt-slot-segment-count {
+        position: absolute; left: 0; right: 0; top: 0; height: var(--h3-slot-label-line);
+        line-height: var(--h3-slot-label-line); text-align: center; white-space: nowrap;
+      }
       .h3-prompt-slot-add { min-width: 15px; padding: 1.5px 3px 0; }
       .h3-prompt-slot-add.is-full { opacity: .22; cursor: not-allowed; }
       .h3-prompt-slot-name {
@@ -10362,6 +11040,11 @@ function install() {
       .h3-prompt-slot-tip.is-flush::after { display: none; }
       /* 找不到工具条时（理论上不会发生）退回视口定位。 */
       .h3-prompt-slot-tip.is-fixed { position: fixed; z-index: 10086; }
+      /* [实验] 拖动时挂在插入光标上的槽名浮窗：外壳、字号、内边距、宽度算法、箭头全和悬停浮窗同一套。
+         差别只有两点：① 不挂在节点里（is-fixed 走视口坐标，层级要高过画布内容）；
+         ② 节点 DOM 跟着画布缩放，视口坐标不缩放，所以 JS 会补一个 scale()（见 promptSlotDragTipScale），
+            缩放原点必须在左上角，否则缩放后 left/top 的定位点会漂。 */
+      .h3-prompt-slot-tip.is-following { z-index: 10087; transform-origin: left top; }
       .h3-prompt-slot-tip.is-visible { opacity: 1; visibility: visible; }
       .h3-prompt-slot-tip-main { max-width: 204px; overflow: hidden; text-overflow: ellipsis; text-align: center; }
       .h3-prompt-slot-tip-sub { max-width: 204px; overflow: hidden; text-overflow: ellipsis; text-align: center; color: rgba(255,255,255,.55); font-size: 10px; font-weight: 500; }
