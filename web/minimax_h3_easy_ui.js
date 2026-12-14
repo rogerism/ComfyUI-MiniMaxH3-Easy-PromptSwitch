@@ -12,6 +12,15 @@ const SELECTED_VIDEO_CONTEXT_CLASS = "MiniMaxH3EasySelectedVideoContext";
 const LOADER_CLASS = "MiniMaxH3EasyLoader";
 const ADAPTER_CLASS = "MiniMaxH3EasyModelAdapter";
 const MEDIA_LOADER_CLASS = "MiniMaxH3EasyMediaLoader";
+const MEDIA_LOADER_ADVANCED_CLASS = "MiniMaxH3EasyMediaLoaderAdvanced";
+// The advanced loader mirrors the main node's 45 transport sockets. Wired
+// media is converted into a virtual link and re-issued as media_N in the
+// submitted prompt, so this ceiling is a transport limit, not a UI one.
+const MEDIA_LOADER_ADVANCED_MAX_LINKS = 45;
+// Single source of truth for the mixed file/wired per-type order. Entries are
+// {k:"f",n:filename,off?} or {k:"w",id,slot,off?}; media_state and
+// minimax_h3_virtual_media_links are derived from it, never edited directly.
+const MEDIA_LOADER_ORDER_PROP = "minimax_h3_media_loader_order";
 const MEDIA_BRIDGE_CLASS = "MiniMaxH3EasyMediaBridge";
 const MEDIA_SPLITTER_CLASS = "MiniMaxH3EasyMediaSplitter";
 const SEGMENT_RENDER_CLASS = "MiniMaxH3EasySegmentRender";
@@ -227,6 +236,14 @@ const TEXT = {
     imageAdapterTitle: ZH_BROWSER ? "MiniMax H3 Easy \u56fe\u7247\u6a21\u578b\u4e2d\u8f6c" : "MiniMax H3 Easy Image Model Bridge",
     mediaBridgeTitle: ZH_BROWSER ? "MiniMax H3 Easy \u5a92\u4f53\u4e2d\u8f6c" : "MiniMax H3 Easy Media Bridge",
     mediaLoaderTitle: ZH_BROWSER ? "MiniMax H3 Easy \u5a92\u4f53\u52a0\u8f7d\u5668" : "MiniMax H3 Easy Media Loader",
+    mediaLoaderAdvancedTitle: ZH_BROWSER ? "MiniMax H3 Easy \u5a92\u4f53\u52a0\u8f7d\u5668\uff08\u8fdb\u9636\uff09" : "MiniMax H3 Easy Media Loader (Advanced)",
+    mediaLoaderAdvancedMenuTitle: ZH_BROWSER ? "\u5a92\u4f53\u52a0\u8f7d\u5668\uff08\u8fdb\u9636\uff09" : "Media Loader (Advanced)",
+    mediaLoaderFetchPreview: ZH_BROWSER ? "\u83b7\u53d6\u9884\u89c8" : "Fetch previews",
+    mediaLoaderFetchingPreview: ZH_BROWSER ? "\u83b7\u53d6\u4e2d\u2026" : "Fetching\u2026",
+    mediaLoaderNoPreviewSource: ZH_BROWSER
+        ? "\u6ca1\u6709\u53ef\u83b7\u53d6\u9884\u89c8\u7684\u63a5\u5165\u7d20\u6750"
+        : "No wired media needs a preview",
+    mediaLoaderLinkedTitle: ZH_BROWSER ? "\u6765\u81ea\u8282\u70b9\u8fde\u7ebf" : "From node connection",
     mediaSplitterTitle: ZH_BROWSER ? "MiniMax H3 Easy \u5a92\u4f53\u62c6\u5206" : "MiniMax H3 Easy Media Splitter",
     mediaLoaderMenuTitle: ZH_BROWSER ? "\u5a92\u4f53\u52a0\u8f7d\u5668" : "Media Loader",
     mediaLoaderAll: ZH_BROWSER ? "\u5a92\u4f53\u8d44\u6e90" : "Media resources",
@@ -683,7 +700,24 @@ function isMediaSplitter(node) {
 }
 
 function isMediaLoader(node) {
-    return nodeMatchesClass(node, MEDIA_LOADER_CLASS, TEXT.mediaLoaderTitle, "__h3EasyMediaLoaderInstalled");
+    return nodeMatchesClass(node, MEDIA_LOADER_CLASS, TEXT.mediaLoaderTitle, "__h3EasyMediaLoaderInstalled")
+        || isMediaLoaderAdvanced(node);
+}
+
+/** The advanced loader is a separate node; never treat it as a plain library. */
+function isMediaLoaderAdvanced(node) {
+    return nodeMatchesClass(
+        node,
+        MEDIA_LOADER_ADVANCED_CLASS,
+        TEXT.mediaLoaderAdvancedTitle,
+        "__h3EasyMediaLoaderAdvancedInstalled",
+    );
+}
+
+// Consumers that can hold a wired/virtual media library. The advanced loader is
+// one of them: it accepts media instead of only accepting uploads.
+function isMediaConsumer(node) {
+    return isTarget(node) || isMediaLoaderAdvanced(node);
 }
 
 function isMediaBridgeOutput(node, sourceSlot = 0, sourceType = "") {
@@ -1016,11 +1050,16 @@ function localizeNodeInstance(node) {
         return;
     }
     if (isMediaLoader(node)) {
-        node.title = TEXT.mediaLoaderTitle;
+        node.title = isMediaLoaderAdvanced(node) ? TEXT.mediaLoaderAdvancedTitle : TEXT.mediaLoaderTitle;
         const outputLabels = { media_bundle: TEXT.mediaBundle };
         for (const output of node.outputs || []) {
             const key = String(output.name || "").toLowerCase();
             if (outputLabels[key]) setLocalizedSlotLabel(output, outputLabels[key]);
+        }
+        if (isMediaLoaderAdvanced(node)) {
+            for (const input of node.inputs || []) {
+                if (String(input.name || "") === "media") setLocalizedSlotLabel(input, TEXT.inputMedia);
+            }
         }
         return;
     }
@@ -1286,13 +1325,15 @@ function localizeNodeDefinition(nodeData) {
         nodeData.category = TEXT.category;
         return;
     }
-    if (!nodeData || ![NODE_CLASS, CONTEXT_SEGMENTS_CLASS, SELECTED_VIDEO_CONTEXT_CLASS, LOADER_CLASS, ADAPTER_CLASS, MEDIA_LOADER_CLASS, MEDIA_BRIDGE_CLASS, MEDIA_SPLITTER_CLASS, OUTPUT_CLASS, EASY_SAMPLER_CLASS, SELFLIFT_STRATEGY_CLASS, SEGMENT_RENDER_CLASS, SEGMENT_SAMPLE_SETUP_CLASS, SEGMENT_STEP_CLASS, SEGMENT_COLLECT_CLASS, SEGMENT_REFINE_CLASS, SEGMENT_REFINE_2D_CLASS, SEGMENT_DECODE_CLASS].includes(nodeData.name)) return;
+    if (!nodeData || ![NODE_CLASS, CONTEXT_SEGMENTS_CLASS, SELECTED_VIDEO_CONTEXT_CLASS, LOADER_CLASS, ADAPTER_CLASS, MEDIA_LOADER_CLASS, MEDIA_LOADER_ADVANCED_CLASS, MEDIA_BRIDGE_CLASS, MEDIA_SPLITTER_CLASS, OUTPUT_CLASS, EASY_SAMPLER_CLASS, SELFLIFT_STRATEGY_CLASS, SEGMENT_RENDER_CLASS, SEGMENT_SAMPLE_SETUP_CLASS, SEGMENT_STEP_CLASS, SEGMENT_COLLECT_CLASS, SEGMENT_REFINE_CLASS, SEGMENT_REFINE_2D_CLASS, SEGMENT_DECODE_CLASS].includes(nodeData.name)) return;
     nodeData.display_name = nodeData.name === LOADER_CLASS
         ? TEXT.loaderTitle
         : nodeData.name === ADAPTER_CLASS
             ? TEXT.adapterTitle
             : nodeData.name === MEDIA_LOADER_CLASS
                 ? TEXT.mediaLoaderTitle
+            : nodeData.name === MEDIA_LOADER_ADVANCED_CLASS
+                ? TEXT.mediaLoaderAdvancedTitle
             : nodeData.name === MEDIA_BRIDGE_CLASS
             ? TEXT.mediaBridgeTitle
             : nodeData.name === MEDIA_SPLITTER_CLASS
@@ -1721,6 +1762,13 @@ function canCreateMediaLoaderFor(node) {
 }
 
 function canAccept(node, mediaType) {
+    if (isMediaLoaderAdvanced(node)) {
+        // The advanced loader has no per-type budget: it is a library, and the
+        // downstream node applies the H3 single-shot limit when it consumes the
+        // bundle. Only the transport socket count is finite.
+        if (getNativeMediaBridgeLink(node)) return false;
+        return normalizeLinks(node).length < MEDIA_LOADER_ADVANCED_MAX_LINKS;
+    }
     if (!isTarget(node) || getNativeMediaBridgeLink(node)) return false;
     const limits = mediaLimits(node);
     if (!limits[mediaType]) return false;
@@ -1831,7 +1879,7 @@ function connectingOutput(canvas) {
 function connectingInput(canvas) {
     const node = canvas?.connecting_node || canvas?.connectingNode;
     const input = canvas?.connecting_input || canvas?.connectingInput;
-    if (!node || !input || !isTarget(node)) return null;
+    if (!node || !input || !isMediaConsumer(node)) return null;
     const index = typeof input === "number" ? input : node.inputs?.indexOf(input);
     const slot = node.inputs?.[Number.isFinite(index) ? index : -1];
     if (String(slot?.name || input?.name || "") !== "media") return null;
@@ -1864,6 +1912,12 @@ function addVirtualLink(targetNode, sourceNode, sourceSlot, sourceType, mediaTyp
         order: links.length + 1,
     });
     resequence(targetNode);
+    // The advanced loader keeps its mixed file/wired order in a separate
+    // property, so a new wire has to be appended there as well.
+    if (isMediaLoaderAdvanced(targetNode)) {
+        mediaLoaderAppendWiredItem(targetNode, sourceId, sourceSlot, mediaType);
+        mediaLoaderRender(targetNode);
+    }
     targetNode.setDirtyCanvas?.(true, true);
     app.graph?.setDirtyCanvas?.(true, true);
     app.graph?.change?.();
@@ -1874,13 +1928,33 @@ function addVirtualLink(targetNode, sourceNode, sourceSlot, sourceType, mediaTyp
 function removeVirtualLink(node, index) {
     const links = ensureLinks(node);
     if (index < 0 || index >= links.length) return false;
-    links.splice(index, 1);
+    const [removed] = links.splice(index, 1);
     resequence(node);
+    if (isMediaLoaderAdvanced(node) && removed) {
+        mediaLoaderDropWiredItem(node, removed.source_id, removed.source_slot);
+        mediaLoaderRender(node);
+    }
     node.setDirtyCanvas?.(true, true);
     app.graph?.setDirtyCanvas?.(true, true);
     app.graph?.change?.();
     requestMentionPreviewRefresh();
     return true;
+}
+
+function mediaLoaderDropWiredItem(node, sourceId, sourceSlot) {
+    const order = mediaLoaderReadOrder(node);
+    let changed = false;
+    for (const group of MEDIA_LOADER_GROUPS) {
+        const items = order[group.type] || [];
+        const next = items.filter((item) => !(item.kind === "wired"
+            && Number(item.sourceId) === Number(sourceId)
+            && Number(item.sourceSlot) === (Number(sourceSlot) || 0)));
+        if (next.length === items.length) continue;
+        order[group.type] = next;
+        changed = true;
+    }
+    if (changed) mediaLoaderWriteOrder(node, order);
+    return changed;
 }
 
 function getNativeGraphLink(graph, linkId) {
@@ -2066,15 +2140,23 @@ function connectionSource(output, originNode, originSlot = 0) {
 
 function rejectsMixedMediaConnection(targetNode, inputIndex, output, originNode, originSlot) {
     const input = targetNode?.inputs?.[Number(inputIndex)];
-    if (!isTarget(targetNode) || String(input?.name || "") !== "media") return false;
+    if (!isMediaConsumer(targetNode) || String(input?.name || "") !== "media") return false;
     const source = connectionSource(output, originNode, originSlot);
     if (!source.node) return false;
+    if (isMediaLoaderAdvanced(targetNode)) {
+        // No chaining: a bundle output must not feed this library. Refusing the
+        // connection (instead of accepting then erroring) makes the wire simply
+        // snap back, which is the behaviour asked for.
+        return isMediaBridgeOutput(source.node, source.slot, source.type);
+    }
+    // Unchanged for the H3 nodes: a media_bundle wired into Media is the normal
+    // single-bridge path and only conflicts with an existing virtual library.
     if (isMediaBridgeOutput(source.node, source.slot, source.type)) return hasVirtualMediaLinks(targetNode);
     return Boolean(getNativeMediaBridgeLink(targetNode));
 }
 
 function convertNativeMediaConnection(targetNode, inputIndex, linkInfo = null) {
-    if (!isTarget(targetNode) || targetNode.__h3VirtualWireClearing) return false;
+    if (!isMediaConsumer(targetNode) || targetNode.__h3VirtualWireClearing) return false;
     const input = targetNode.inputs?.[inputIndex];
     if (!input || !/^media(?:_\d+)?$/i.test(String(input.name || ""))) return false;
 
@@ -2178,7 +2260,7 @@ function linkHighlighted(canvas, targetNode, sourceNode) {
 function hitTestLinks(graph, x, y) {
     let best = null;
     for (const targetNode of graph?._nodes || []) {
-        if (!isTarget(targetNode)) continue;
+        if (!isMediaConsumer(targetNode)) continue;
         const links = ensureLinks(targetNode);
         links.forEach((link, index) => {
             const geometry = linkGeometry(targetNode, link);
@@ -2264,6 +2346,16 @@ function openCreateMenu(canvas, targetNode, event, allowedTypes) {
                 finish();
             },
         });
+        // Dragging a wire out of the H3 Media dot and releasing on empty canvas
+        // is how this menu appears, so the advanced variant belongs next to the
+        // plain one instead of only in the node search.
+        items.push({
+            content: TEXT.mediaLoaderAdvancedMenuTitle,
+            callback: () => {
+                createMediaLoaderNode(canvas, targetNode, [x, y], MEDIA_LOADER_ADVANCED_CLASS);
+                finish();
+            },
+        });
     }
     if (!globalThis.LiteGraph?.ContextMenu || !items.length) {
         deferredCreateMenuPending = false;
@@ -2320,12 +2412,12 @@ function createResourceNode(canvas, targetNode, mediaType, position) {
     return true;
 }
 
-function createMediaLoaderNode(canvas, targetNode, position) {
+function createMediaLoaderNode(canvas, targetNode, position, classType = MEDIA_LOADER_CLASS) {
     if (!canCreateMediaLoaderFor(targetNode)) return false;
     const graph = canvas?.graph || app.graph;
     const LiteGraph = globalThis.LiteGraph;
     if (!graph || !LiteGraph?.createNode) return false;
-    const node = LiteGraph.createNode(MEDIA_LOADER_CLASS);
+    const node = LiteGraph.createNode(classType);
     if (!node) return false;
     node.pos = [position[0], position[1]];
     graph.add(node);
@@ -2374,7 +2466,7 @@ function getPendingConnectorLink(canvas) {
     if (outputIndex >= 0 && inputIndex < 0) direction = "from_output";
     if (direction === "from_input") {
         const input = endpointNode?.inputs?.[inputIndex] || endpointSlot;
-        if (!isTarget(endpointNode) || String(input?.name || "") !== "media") return null;
+        if (!isMediaConsumer(endpointNode) || String(input?.name || "") !== "media") return null;
         return { direction, targetNode: endpointNode, targetSlot: inputIndex };
     }
     const output = endpointNode?.outputs?.[outputIndex] || endpointSlot || {};
@@ -2501,7 +2593,7 @@ function getTargetInputLinkId(pending) {
 }
 
 function getVirtualLinkCount(node) {
-    return isTarget(node) ? ensureLinks(node).length : 0;
+    return isMediaConsumer(node) ? ensureLinks(node).length : 0;
 }
 
 function hasDeferredInputDropConnected(canvas, pending, before, nativeLinkCreated = false) {
@@ -2635,7 +2727,7 @@ function installQuickCreateCapture(canvas) {
         const [x, y] = pointerGraphPosition(canvas, event);
         if (pending.direction === "from_output") {
             const target = (canvas.graph?._nodes || []).find((node) => {
-                if (!isTarget(node)) return false;
+                if (!isMediaConsumer(node)) return false;
                 const dot = getMediaDot(node);
                 return dot && Math.hypot(x - dot.x, y - dot.y) <= 18;
             });
@@ -2731,7 +2823,7 @@ function drawLinks(canvas, ctx) {
     if (!graph?._nodes || canvas.links_render_mode === globalThis.LiteGraph?.HIDDEN_LINK) return;
     let missingLinkFound = false;
     for (const targetNode of graph._nodes) {
-        if (!isTarget(targetNode)) continue;
+        if (!isMediaConsumer(targetNode)) continue;
         const links = ensureLinks(targetNode);
         for (const link of links) {
             const geometry = linkGeometry(targetNode, link);
@@ -2822,7 +2914,7 @@ function patchCanvas() {
 function getInputConnection(canvas) {
     const node = canvas?.connecting_node || canvas?.connectingNode;
     const input = canvas?.connecting_input || canvas?.connectingInput;
-    if (!node || !isTarget(node) || !input) return null;
+    if (!node || !isMediaConsumer(node) || !input) return null;
     const slot = typeof input === "number" ? node.inputs?.[input] : input;
     if (String(slot?.name || "") !== "media") return null;
     return { targetNode: node };
@@ -2934,6 +3026,27 @@ function patchGraphToPrompt() {
                         "latent_upscale_sizing",
                         getWidgetValue(node, "latent_upscale_sizing", "scale by multiplier"),
                     );
+                }
+                continue;
+            }
+            if (isMediaLoaderAdvanced(node)) {
+                const promptNode = output[String(node.id)];
+                if (!promptNode) continue;
+                promptNode.inputs ||= {};
+                // The loader never self-contains data cross-node: the plan names
+                // the merged file/wired order, and only wired entries also get a
+                // media_N reference. Disabled entries are dropped from both, so
+                // they neither load nor execute upstream.
+                const { plan, wired } = mediaLoaderAdvancedPlan(node);
+                for (let index = 1; index <= MEDIA_LOADER_ADVANCED_MAX_LINKS; index += 1) {
+                    delete promptNode.inputs[`media_${index}`];
+                    delete promptNode.inputs[`media_type_${index}`];
+                }
+                promptNode.inputs.media_slots = JSON.stringify(plan);
+                for (const { index, item } of wired) {
+                    if (!output[String(item.sourceId)]) continue;
+                    promptNode.inputs[`media_${index}`] = [String(item.sourceId), Number(item.sourceSlot) || 0];
+                    promptNode.inputs[`media_type_${index}`] = item.type;
                 }
                 continue;
             }
@@ -3161,10 +3274,258 @@ function mediaLoaderEntryUrl(filename, type) {
     return `/view?${params.toString()}`;
 }
 
+function mediaViewUrl(asset) {
+    if (!asset?.filename) return "";
+    const params = new URLSearchParams({
+        filename: String(asset.filename),
+        type: String(asset.storage || "input"),
+    });
+    if (asset.subfolder) params.set("subfolder", String(asset.subfolder));
+    return `/view?${params.toString()}`;
+}
+
+// ---------------------------------------------------------------------------
+// Advanced Media Loader: one ordered list per media type
+// ---------------------------------------------------------------------------
+// Uploaded files live in media_state and wired inputs live in the
+// minimax_h3_virtual_media_links property. Both are positional-free stores, so
+// neither can express "file, wired, file" ordering on its own. The order
+// property is the single source of truth for the advanced loader and the two
+// legacy stores are projected back from it, which keeps canvas drawing, prompt
+// transport and the plain loader's data format untouched.
+
+function mediaLoaderDeriveOrder(node) {
+    const state = mediaLoaderState(node);
+    const result = {};
+    for (const group of MEDIA_LOADER_GROUPS) {
+        result[group.type] = (state[group.key] || []).map((filename) => ({
+            kind: "file",
+            filename,
+            type: group.type,
+            enabled: !state.disabled[group.key].includes(filename),
+        }));
+    }
+    for (const link of normalizeLinks(node, false)) {
+        const type = String(link.media_type || "image").toLowerCase();
+        if (!result[type]) continue;
+        result[type].push({
+            kind: "wired",
+            sourceId: Number(link.source_id),
+            sourceSlot: Number(link.source_slot) || 0,
+            type,
+            enabled: true,
+        });
+    }
+    return result;
+}
+
+function mediaLoaderReadOrder(node) {
+    const raw = node?.properties?.[MEDIA_LOADER_ORDER_PROP];
+    const derived = mediaLoaderDeriveOrder(node);
+    const canResolve = typeof app.graph?.getNodeById === "function";
+    const result = {};
+    for (const group of MEDIA_LOADER_GROUPS) {
+        const list = Array.isArray(raw?.[group.type]) ? raw[group.type] : null;
+        if (!list) {
+            result[group.type] = derived[group.type];
+            continue;
+        }
+        const items = [];
+        const seen = new Set();
+        for (const entry of list) {
+            if (!entry || typeof entry !== "object") continue;
+            if (entry.k === "w") {
+                const sourceId = Number(entry.id);
+                if (!Number.isFinite(sourceId)) continue;
+                const sourceSlot = Number(entry.s) || 0;
+                const key = `w:${sourceId}:${sourceSlot}`;
+                if (seen.has(key)) continue;
+                if (canResolve && !app.graph.getNodeById(sourceId)) continue;
+                seen.add(key);
+                items.push({
+                    kind: "wired",
+                    sourceId,
+                    sourceSlot,
+                    type: group.type,
+                    enabled: entry.off !== true,
+                });
+                continue;
+            }
+            const filename = String(entry.n || "").replaceAll("\\", "/").replace(/^\/+/, "").trim();
+            if (!filename || filename.split("/").includes("..")) continue;
+            const key = `f:${filename}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            items.push({ kind: "file", filename, type: group.type, enabled: entry.off !== true });
+        }
+        // The order property is authoritative for what it lists, but it can be
+        // behind the two legacy stores: a wire dropped while the property was
+        // stale, or a file uploaded through a path that only touched
+        // media_state. Adopt the leftovers at the end instead of hiding them.
+        for (const item of derived[group.type]) {
+            const key = mediaLoaderItemKey(item);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            items.push(item);
+        }
+        result[group.type] = items;
+    }
+    return result;
+}
+
+// Project the order back into the two stores the rest of the plugin reads.
+function mediaLoaderProjectStores(node, order) {
+    node.properties ||= {};
+    const state = {};
+    for (const group of MEDIA_LOADER_GROUPS) {
+        state[group.key] = (order[group.type] || [])
+            .filter((item) => item.kind === "file")
+            .map((item) => (item.enabled === false
+                ? { filename: item.filename, enabled: false }
+                : { filename: item.filename }));
+    }
+    const value = JSON.stringify(state);
+    const widget = getWidget(node, "media_state");
+    if (widget) {
+        widget.value = value;
+        if (widget._state) widget._state.value = value;
+    }
+    node.properties.media_loader_state = value;
+    // Wired items keep using the main node's virtual-link format so the canvas
+    // draws them with the normal curve renderer and older builds still parse
+    // the property. Disabled items stay listed: their wire is still on canvas.
+    const links = [];
+    for (const group of MEDIA_LOADER_GROUPS) {
+        let ordinal = 0;
+        for (const item of order[group.type] || []) {
+            if (item.kind !== "wired") continue;
+            ordinal += 1;
+            links.push({
+                source_id: Number(item.sourceId),
+                source_slot: Number(item.sourceSlot) || 0,
+                source_type: "*",
+                media_type: group.type,
+                order: ordinal,
+            });
+        }
+    }
+    node.properties[LINKS_PROP] = links;
+}
+
+function mediaLoaderWriteOrder(node, order) {
+    node.properties ||= {};
+    const serialized = {};
+    for (const group of MEDIA_LOADER_GROUPS) {
+        serialized[group.type] = (order[group.type] || []).map((item) => {
+            const prefix = item.kind === "wired"
+                ? { k: "w", id: Number(item.sourceId), s: Number(item.sourceSlot) || 0 }
+                : { k: "f", n: item.filename };
+            return item.enabled === false ? { ...prefix, off: true } : prefix;
+        });
+    }
+    node.properties[MEDIA_LOADER_ORDER_PROP] = serialized;
+    mediaLoaderProjectStores(node, order);
+}
+
+// New wires land at the end of their type section, matching the plain loader's
+// append-on-connect behaviour.
+function mediaLoaderAppendWiredItem(node, sourceId, sourceSlot, mediaType) {
+    const type = String(mediaType || "image").toLowerCase();
+    if (!MEDIA_LOADER_GROUPS.some((group) => group.type === type)) return;
+    const order = mediaLoaderReadOrder(node);
+    const items = order[type] || [];
+    const exists = items.some((item) => item.kind === "wired"
+        && Number(item.sourceId) === Number(sourceId)
+        && Number(item.sourceSlot) === (Number(sourceSlot) || 0));
+    if (exists) return;
+    items.push({ kind: "wired", sourceId: Number(sourceId), sourceSlot: Number(sourceSlot) || 0, type, enabled: true });
+    order[type] = items;
+    mediaLoaderWriteOrder(node, order);
+}
+
+// The transport plan handed to the backend. Every enabled item is listed in
+// display order; wired items also claim one of the 45 media_N sockets.
+function mediaLoaderAdvancedPlan(node) {
+    const order = mediaLoaderReadOrder(node);
+    const plan = [];
+    const wired = [];
+    let linkIndex = 0;
+    for (const group of MEDIA_LOADER_GROUPS) {
+        for (const item of order[group.type] || []) {
+            if (item.enabled === false) continue;
+            if (item.kind === "file") {
+                plan.push({ f: item.filename });
+                continue;
+            }
+            linkIndex += 1;
+            plan.push({ l: linkIndex });
+            wired.push({ index: linkIndex, item });
+        }
+    }
+    return { plan, wired };
+}
+
+// Items for one section, in display order. The plain loader can only hold
+// files, so its items are derived from the filename library directly.
+function mediaLoaderReadItems(node, group) {
+    if (isMediaLoaderAdvanced(node)) return mediaLoaderReadOrder(node)[group.type] || [];
+    const state = mediaLoaderState(node);
+    return (state[group.key] || []).map((filename) => ({
+        kind: "file",
+        filename,
+        type: group.type,
+        enabled: !state.disabled[group.key].includes(filename),
+    }));
+}
+
+function mediaLoaderWriteItems(node, group, items) {
+    if (isMediaLoaderAdvanced(node)) {
+        const order = mediaLoaderReadOrder(node);
+        order[group.type] = items;
+        mediaLoaderWriteOrder(node, order);
+    } else {
+        const next = mediaLoaderReadState(node);
+        next[group.key] = items.map((item) => item.filename);
+        next.disabled[group.key] = items.filter((item) => item.enabled === false).map((item) => item.filename);
+        mediaLoaderWriteState(node, next);
+        return;
+    }
+    mediaLoaderNotifyStateChanged(node);
+}
+
+function mediaLoaderItemKey(item) {
+    return item?.kind === "wired"
+        ? `w:${item.sourceId}:${item.sourceSlot}`
+        : `f:${item.filename}`;
+}
+
+function mediaLoaderWiredSource(item) {
+    if (item?.kind !== "wired") return null;
+    return app.graph?.getNodeById?.(Number(item.sourceId)) || null;
+}
+
+// A wired card needs a URL to show anything. Prefer the source's own file
+// widget (direct loader); fall back to the artifact a downstream preview or
+// save node already wrote, which is what the 获取预览 button fills in.
+function mediaLoaderWiredAsset(item) {
+    const source = mediaLoaderWiredSource(item);
+    if (!source) return null;
+    const direct = sourceAssetDescriptor(source, item.type);
+    if (direct) return direct;
+    return previewOutputAsset(source, Number(item.sourceSlot) || 0, item.type)?.asset || null;
+}
+
+function mediaLoaderItemLabel(item) {
+    if (item?.kind === "wired") {
+        const source = mediaLoaderWiredSource(item);
+        return sourceFilename(source, item.type) || sourceLabel(source);
+    }
+    return String(item?.filename || "");
+}
+
 function mediaLoaderMentionOptions(source, targetNode = source, includeDisabled = false) {
     source = isMediaLoader(source) ? source : null;
     if (!source) return [];
-    const state = mediaLoaderState(source);
     const result = [];
     const counts = { image: 0, video: 0, audio: 0 };
     let mediaIndex = 0;
@@ -3172,21 +3533,28 @@ function mediaLoaderMentionOptions(source, targetNode = source, includeDisabled 
     // the official type-local Picture/Video/Audio tags downstream.
     for (const type of ["image", "audio", "video"]) {
         if (isImageNode(targetNode) && type !== "image") continue;
-        const key = `${type}s`;
-        for (const [index, filename] of (state[key] || []).entries()) {
-            const disabled = state.disabled[key].includes(filename);
+        const group = MEDIA_LOADER_GROUPS.find((entry) => entry.type === type);
+        if (!group) continue;
+        const items = mediaLoaderReadItems(source, group);
+        for (const [index, item] of items.entries()) {
+            const disabled = item.enabled === false;
             if (disabled && !includeDisabled) continue;
             if (!disabled) { counts[type] += 1; mediaIndex += 1; }
             const ordinal = disabled ? null : counts[type];
             const tag = promptMentionTag(type, ordinal);
             const mode = referenceMentionMode(targetNode);
-            const fullLabel = filename.split(/[\\/]/).pop() || filename;
+            const asset = item.kind === "wired" ? mediaLoaderWiredAsset(item) : null;
+            const name = mediaLoaderItemLabel(item);
+            const fullLabel = name.split(/[\\/]/).pop() || name;
             const label = mode === "index" && !disabled ? `${LABELS[type] || type}${ordinal}` : truncateMentionLabel(fullLabel);
             result.push({
                 type, tag, token: `@${mode === "index" ? label : fullLabel}`, label, fullLabel,
                 ordinal, libraryOrdinal: index + 1, disabled, referenceMode: mode, source: TEXT.mediaLoaderMenuTitle,
                 sourceId: Number(source.id), sourceSlot: 0, mediaIndex: disabled ? null : mediaIndex,
-                previewUrl: mediaLoaderEntryUrl(filename, type), filename,
+                itemKey: mediaLoaderItemKey(item),
+                previewUrl: item.kind === "wired" ? mediaViewUrl(asset) : mediaLoaderEntryUrl(item.filename, type),
+                filename: item.kind === "wired" ? String(asset?.filename || "") : item.filename,
+                asset,
             });
         }
     }
@@ -7936,8 +8304,13 @@ function promptOptimizerResources(node) {
         return mediaLoaderMentionOptions(loader, node).map((option) => ({
             type: option.type,
             tag: option.tag,
-            name: option.filename,
-            asset: { filename: option.filename, subfolder: "", storage: "input" },
+            name: option.filename || option.fullLabel,
+            // Wired media has no input-file identity. Reuse whatever the source
+            // node or its preview already wrote instead of fabricating an
+            // input-directory entry that does not exist.
+            asset: option.asset
+                ? { filename: option.asset.filename, subfolder: String(option.asset.subfolder || ""), storage: String(option.asset.storage || "input") }
+                : { filename: option.filename, subfolder: "", storage: "input" },
         }));
     }
     const counts = { image: 0, video: 0, audio: 0 };
@@ -9123,6 +9496,7 @@ function isTransportInputName(name) {
     const value = String(name || "");
     return /^media_[0-9]+$/i.test(value)
         || /^media_type_[0-9]+$/i.test(value)
+        || value === "media_slots"
         || value === "prompt_optimizer_resources"
         || value === "prompt_optimizer_marker"
         || value === "prompt_optimizer_prompt_connected";
@@ -10177,6 +10551,61 @@ function mediaLoaderReadState(node) {
     };
 }
 
+// ---------------------------------------------------------------------------
+// 获取预览 (manual only)
+// ---------------------------------------------------------------------------
+// A wired card has nothing to point at until something writes a file. For each
+// wired item without a usable asset, ask its downstream preview/save node to run
+// — every such node under this loader goes into ONE queue item, because
+// capturePreviewOutputs submits a single /prompt with the whole target list.
+async function mediaLoaderFetchPreviews(node) {
+    if (!isMediaLoaderAdvanced(node)) return false;
+    const button = node.__h3MediaLoaderFetchPreview;
+    if (node.__h3MediaLoaderPreviewTask) return node.__h3MediaLoaderPreviewTask;
+
+    const task = (async () => {
+        if (button) {
+            button.disabled = true;
+            button.textContent = TEXT.mediaLoaderFetchingPreview;
+        }
+        try {
+            const targets = [];
+            const ordered = mediaLoaderReadOrder(node);
+            for (const group of MEDIA_LOADER_GROUPS) {
+                for (const item of ordered[group.type] || []) {
+                    if (item.kind !== "wired") continue;
+                    const source = mediaLoaderWiredSource(item);
+                    if (!source) continue;
+                    // Already previewable (direct loader, or a previous run) —
+                    // no reason to queue anything for it.
+                    if (mediaLoaderWiredAsset(item)?.filename) continue;
+                    for (const target of previewOutputTargets(source, Number(item.sourceSlot) || 0)) {
+                        if (!targets.includes(target)) targets.push(target);
+                    }
+                }
+            }
+            if (!targets.length) {
+                globalThis.alert?.(TEXT.mediaLoaderNoPreviewSource);
+                return false;
+            }
+            const captured = await capturePreviewOutputs(node, targets);
+            if (captured) mediaLoaderRender(node);
+            return captured;
+        } finally {
+            if (button) {
+                button.disabled = false;
+                button.textContent = TEXT.mediaLoaderFetchPreview;
+            }
+        }
+    })();
+    node.__h3MediaLoaderPreviewTask = task;
+    try {
+        return await task;
+    } finally {
+        node.__h3MediaLoaderPreviewTask = null;
+    }
+}
+
 function mediaLoaderWriteState(node, state) {
     const unique = (values) => [...new Set((Array.isArray(values) ? values : []).map((value) => String(value || "").trim()).filter(Boolean))];
     const value = JSON.stringify(Object.fromEntries(MEDIA_LOADER_GROUPS.map((group) => [
@@ -10189,6 +10618,12 @@ function mediaLoaderWriteState(node, state) {
     if (widget._state) widget._state.value = value;
     node.properties ||= {};
     node.properties.media_loader_state = value;
+    mediaLoaderNotifyStateChanged(node);
+}
+
+// Shared tail for every library mutation: whoever consumes this loader must
+// forget a remembered pre-optimization prompt, then the canvas refreshes.
+function mediaLoaderNotifyStateChanged(node) {
     for (const target of app.graph?._nodes || []) {
         if (!isTarget(target)) continue;
         const native = getNativeMediaBridgeLink(target);
@@ -10321,10 +10756,21 @@ function mediaLoaderCardTitle(card, filename) {
     return duration ? `${duration}\u00b7${filename}` : filename;
 }
 
-function mediaLoaderItemPreview(filename, type) {
+function mediaLoaderItemPreviewUrl(item, type) {
+    if (item?.kind === "wired") {
+        const asset = mediaLoaderWiredAsset(item);
+        // Audio cannot be seeded from a URL until the preview exists, and a
+        // wired image with no artifact yet simply renders the fallback tile.
+        return asset?.filename ? mediaViewUrl(asset) : "";
+    }
+    return mediaLoaderEntryUrl(item?.filename, type);
+}
+
+function mediaLoaderItemPreview(item, type) {
     const thumb = document.createElement("div");
     thumb.className = `h3-media-loader-thumb is-${type}`;
     thumb.setAttribute("aria-hidden", "true");
+    const previewUrl = mediaLoaderItemPreviewUrl(item, type);
     if (type === "audio") {
         const wave = document.createElement("span");
         wave.className = "h3-media-loader-audio-wave";
@@ -10336,14 +10782,31 @@ function mediaLoaderItemPreview(filename, type) {
         const audio = document.createElement("audio");
         audio.className = "h3-media-loader-audio-player";
         audio.preload = "none";
-        audio.src = mediaLoaderEntryUrl(filename, type);
+        if (previewUrl) audio.src = previewUrl;
         audio.setAttribute("aria-hidden", "true");
         thumb.__h3MediaLoaderAudio = audio;
         thumb.append(wave, audio);
+        if (!previewUrl) {
+            // Wired audio has no playable artifact until a preview is fetched.
+            thumb.classList.add("is-wired-pending");
+            wave.hidden = true;
+            const fallback = document.createElement("span");
+            fallback.className = "h3-media-loader-preview-fallback";
+            fallback.textContent = "Audio";
+            thumb.append(fallback);
+        }
         return thumb;
     }
 
-    const previewUrl = mediaLoaderEntryUrl(filename, type);
+    if (!previewUrl) {
+        // Nothing to point an <img> at, so do not even create one: an empty src
+        // fires an error and would be indistinguishable from a broken file.
+        const fallback = document.createElement("span");
+        fallback.className = "h3-media-loader-preview-fallback";
+        fallback.textContent = type === "video" ? "Video" : "Image";
+        thumb.append(fallback);
+        return thumb;
+    }
 
     const media = document.createElement(type === "video" ? "video" : "img");
     media.alt = "";
@@ -10459,6 +10922,19 @@ async function mediaLoaderUploadFilesNow(node, fileList) {
             if (!latest[key].includes(filename)) latest[key].push(filename);
         }
         mediaLoaderWriteState(node, latest);
+        if (isMediaLoaderAdvanced(node)) {
+            // The advanced loader reads its order property first, so new files
+            // must be appended there or they never show up on the panel.
+            const order = mediaLoaderReadOrder(node);
+            for (const { key, filename } of uploaded) {
+                const group = MEDIA_LOADER_GROUPS.find((entry) => entry.key === key);
+                if (!group) continue;
+                const items = order[group.type];
+                if (items.some((item) => item.kind === "file" && item.filename === filename)) continue;
+                items.push({ kind: "file", filename, type: group.type, enabled: true });
+            }
+            mediaLoaderWriteOrder(node, order);
+        }
         mediaLoaderRender(node);
     }
     const notices = [];
@@ -10515,9 +10991,11 @@ function mediaLoaderClipboardMediaFiles(dataTransfer) {
         .filter((file) => Boolean(mediaLoaderTypeForFile(file)));
 }
 
-function isStrictMediaLoaderNode(node) {
+// Every node in the graph that owns a media library (plain or advanced).
+function isAnyMediaLoaderNode(node) {
     if (!node) return false;
     if (node.constructor?.prototype?.__h3EasyMediaLoaderInstalled === true) return true;
+    if (node.constructor?.prototype?.__h3EasyMediaLoaderAdvancedInstalled === true) return true;
     const candidates = [
         node.comfyClass,
         node.type,
@@ -10525,7 +11003,8 @@ function isStrictMediaLoaderNode(node) {
         node.constructor?.type,
         node.constructor?.nodeData?.name,
     ];
-    return candidates.some((value) => value != null && String(value) === MEDIA_LOADER_CLASS);
+    return candidates.some((value) => value != null
+        && [MEDIA_LOADER_CLASS, MEDIA_LOADER_ADVANCED_CLASS].includes(String(value)));
 }
 
 function mediaLoaderSelectedNode() {
@@ -10539,7 +11018,7 @@ function mediaLoaderSelectedNode() {
     ));
     const current = canvas?.current_node;
     if (!selected.length && current?.is_selected) selected.push(current);
-    if (selected.length !== 1 || !isStrictMediaLoaderNode(selected[0])) return null;
+    if (selected.length !== 1 || !isAnyMediaLoaderNode(selected[0])) return null;
     return selected[0];
 }
 
@@ -10620,11 +11099,15 @@ function installMediaLoaderFileDrop(node, panel) {
     });
 }
 
-function mediaLoaderUpdateCard(card, group, filename, index, enabled, activeIndex) {
+function mediaLoaderUpdateCard(card, group, item, index, enabled, activeIndex) {
+    const label = mediaLoaderItemLabel(item);
     card.dataset.index = String(index);
-    card.dataset.filename = filename;
+    card.dataset.itemKey = mediaLoaderItemKey(item);
     card.dataset.mediaType = group.type;
-    card.title = mediaLoaderCardTitle(card, filename);
+    card.dataset.kind = item.kind;
+    card.dataset.itemLabel = label;
+    card.title = mediaLoaderCardTitle(card, label);
+    card.classList.toggle("is-wired", item.kind === "wired");
     card.classList.toggle("is-disabled", !enabled);
     const tag = card.querySelector(".h3-media-loader-tag");
     tag.hidden = !enabled;
@@ -10633,17 +11116,89 @@ function mediaLoaderUpdateCard(card, group, filename, index, enabled, activeInde
     toggle.title = enabled ? TEXT.mediaLoaderDisable : TEXT.mediaLoaderEnable;
     toggle.setAttribute("aria-label", toggle.title);
     toggle.setAttribute("aria-pressed", String(enabled));
-    const label = card.querySelector(".h3-media-loader-label");
-    label.textContent = filename.split(/[\\/]/).pop() || filename;
-    label.title = filename;
+    const name = card.querySelector(".h3-media-loader-label");
+    name.textContent = label.split(/[\\/]/).pop() || label;
+    name.title = label;
 }
 
-function mediaLoaderCreateCard(node, group, filename) {
+// Binds the play button to whichever <audio> element the card currently owns.
+// Called again whenever 获取预览 swaps the thumbnail, so the button keeps
+// pointing at the live element instead of a discarded one.
+function mediaLoaderBindAudioCard(card, play, audio) {
+    if (!card || !play) return;
+    const playState = play.querySelector(".h3-media-loader-play-state");
+    card.__h3MediaLoaderAudio = audio;
+    play.hidden = !audio?.getAttribute("src");
+    const syncAudioButton = () => {
+        const current = card.__h3MediaLoaderAudio;
+        const playing = Boolean(current) && !current.paused && !current.ended;
+        if (playState) playState.textContent = playing ? "\u2161" : "";
+        play.title = playing ? TEXT.mediaLoaderPause : TEXT.mediaLoaderPlay;
+        play.setAttribute("aria-label", play.title);
+        card.classList.toggle("is-playing", playing);
+    };
+    card.__h3MediaLoaderSyncAudioButton = syncAudioButton;
+    if (!play.__h3MediaLoaderAudioBound) {
+        // Bind the button once and resolve the element per click: the thumbnail
+        // (and therefore the <audio>) can be replaced later.
+        play.__h3MediaLoaderAudioBound = true;
+        play.addEventListener("pointerdown", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+        });
+        play.addEventListener("mousedown", (event) => event.stopPropagation());
+        play.addEventListener("click", async (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            const current = card.__h3MediaLoaderAudio;
+            if (!current) return;
+            if (!current.paused && !current.ended) {
+                current.pause();
+                return;
+            }
+            if (current.ended) current.currentTime = 0;
+            if (mediaLoaderActiveAudio && mediaLoaderActiveAudio !== current) {
+                mediaLoaderActiveAudio.pause();
+            }
+            mediaLoaderActiveAudio = current;
+            try {
+                await current.play();
+            } catch (error) {
+                if (mediaLoaderActiveAudio === current) mediaLoaderActiveAudio = null;
+                card.__h3MediaLoaderSyncAudioButton?.();
+                console.warn("Media Loader audio preview could not play", error);
+            }
+        });
+    }
+    if (!audio) return;
+    audio.__h3MediaLoaderPlayButton = play;
+    audio.preload = "metadata";
+    const syncAudioDuration = () => {
+        const duration = formatAudioDurationLabel(audio.duration);
+        if (!duration) return;
+        card.__h3MediaLoaderDurationLabel = duration;
+        card.title = mediaLoaderCardTitle(card, card.dataset.itemLabel || "");
+    };
+    audio.addEventListener("loadedmetadata", syncAudioDuration, { once: true });
+    if (audio.readyState >= 1) syncAudioDuration();
+    audio.addEventListener("play", syncAudioButton);
+    audio.addEventListener("pause", () => {
+        syncAudioButton();
+        if (mediaLoaderActiveAudio === audio) mediaLoaderActiveAudio = null;
+    });
+    audio.addEventListener("ended", syncAudioButton);
+    syncAudioButton();
+}
+
+// Wired media can be disabled but the card itself is the wire: removing it
+// disconnects the source.
+function mediaLoaderCreateCard(node, group, item) {
     const card = document.createElement("div");
     card.className = `h3-media-loader-card is-${group.type}`;
     card.draggable = true;
     card.tabIndex = 0;
-    const preview = mediaLoaderItemPreview(filename, group.type);
+    const preview = mediaLoaderItemPreview(item, group.type);
+    card.__h3MediaLoaderThumb = preview;
     card.append(preview);
 
     if (group.type === "audio") {
@@ -10658,56 +11213,7 @@ function mediaLoaderCreateCard(node, group, filename) {
         play.setAttribute("aria-label", TEXT.mediaLoaderPlay);
         card.__h3MediaLoaderAudio = audio;
         card.__h3MediaLoaderPlay = play;
-        if (audio) {
-            audio.__h3MediaLoaderPlayButton = play;
-            audio.preload = "metadata";
-            const syncAudioDuration = () => {
-                const duration = formatAudioDurationLabel(audio.duration);
-                if (!duration) return;
-                card.__h3MediaLoaderDurationLabel = duration;
-                card.title = mediaLoaderCardTitle(card, card.dataset.filename || filename);
-            };
-            audio.addEventListener("loadedmetadata", syncAudioDuration, { once: true });
-            if (audio.readyState >= 1) syncAudioDuration();
-            const syncAudioButton = () => {
-                const playing = !audio.paused && !audio.ended;
-                playState.textContent = playing ? "\u2161" : "";
-                play.title = playing ? TEXT.mediaLoaderPause : TEXT.mediaLoaderPlay;
-                play.setAttribute("aria-label", play.title);
-                card.classList.toggle("is-playing", playing);
-            };
-            audio.addEventListener("play", syncAudioButton);
-            audio.addEventListener("pause", () => {
-                syncAudioButton();
-                if (mediaLoaderActiveAudio === audio) mediaLoaderActiveAudio = null;
-            });
-            audio.addEventListener("ended", syncAudioButton);
-            play.addEventListener("pointerdown", (event) => {
-                event.preventDefault();
-                event.stopPropagation();
-            });
-            play.addEventListener("mousedown", (event) => event.stopPropagation());
-            play.addEventListener("click", async (event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                if (!audio.paused && !audio.ended) {
-                    audio.pause();
-                    return;
-                }
-                if (audio.ended) audio.currentTime = 0;
-                if (mediaLoaderActiveAudio && mediaLoaderActiveAudio !== audio) {
-                    mediaLoaderActiveAudio.pause();
-                }
-                mediaLoaderActiveAudio = audio;
-                try {
-                    await audio.play();
-                } catch (error) {
-                    if (mediaLoaderActiveAudio === audio) mediaLoaderActiveAudio = null;
-                    syncAudioButton();
-                    console.warn("Media Loader audio preview could not play", error);
-                }
-            });
-        }
+        mediaLoaderBindAudioCard(card, play, audio);
         card.append(play);
     }
 
@@ -10731,9 +11237,12 @@ function mediaLoaderCreateCard(node, group, filename) {
         }
         const index = Number(card.dataset.index);
         if (!Number.isInteger(index)) return;
-        const next = mediaLoaderReadState(node);
-        next[group.key].splice(index, 1);
-        mediaLoaderWriteState(node, next);
+        const current = mediaLoaderReadItems(node, group);
+        if (!current[index]) return;
+        // The wired card *is* the connection: the native link was consumed when
+        // it was dropped, so dropping the item is what disconnects it.
+        current.splice(index, 1);
+        mediaLoaderWriteItems(node, group, current);
         mediaLoaderRender(node);
     });
     card.append(tag, label, remove);
@@ -10747,16 +11256,31 @@ function mediaLoaderCreateCard(node, group, filename) {
     toggle.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopPropagation();
-        const next = mediaLoaderReadState(node);
-        const filename = card.dataset.filename;
-        const disabled = next.disabled[group.key];
-        const index = disabled.indexOf(filename);
-        if (index < 0) disabled.push(filename);
-        else disabled.splice(index, 1);
-        mediaLoaderWriteState(node, next);
+        const index = Number(card.dataset.index);
+        if (!Number.isInteger(index)) return;
+        const current = mediaLoaderReadItems(node, group);
+        const item = current[index];
+        if (!item) return;
+        current[index] = { ...item, enabled: item.enabled === false };
+        mediaLoaderWriteItems(node, group, current);
         mediaLoaderRender(node);
     });
     card.append(toggle);
+
+    // Wired marker: a real element (not a ::before glyph) so it can own its own
+    // hover state and carry a native tooltip. A pseudo-element inherits the
+    // card's hit area and was pointer-events:none, so it could never be hovered
+    // on its own; that is the whole point of this marker.
+    const wiredMark = document.createElement("span");
+    wiredMark.className = "h3-media-loader-wired-mark";
+    wiredMark.title = TEXT.mediaLoaderLinkedTitle;
+    wiredMark.setAttribute("role", "img");
+    wiredMark.setAttribute("aria-label", TEXT.mediaLoaderLinkedTitle);
+    // Grabbing the glyph (it hangs over the card edge) must not start a drag.
+    wiredMark.addEventListener("pointerdown", (event) => event.stopPropagation());
+    wiredMark.addEventListener("mousedown", (event) => event.stopPropagation());
+    card.__h3MediaLoaderWiredMark = wiredMark;
+    card.append(wiredMark);
 
     card.addEventListener("dragstart", (event) => {
         mediaLoaderInternalDrag = { node, groupType: group.type, card };
@@ -10792,38 +11316,38 @@ function mediaLoaderCreateCard(node, group, filename) {
         const index = Number(card.dataset.index);
         mediaLoaderInternalDrag = null;
         if (!Number.isInteger(from) || !Number.isInteger(index) || from === index) return;
-        const next = mediaLoaderReadState(node);
-        // The entire target card is the hit area. Swap cards directly instead
-        // of requiring the pointer to land on a particular half of the tile.
-        [next[group.key][from], next[group.key][index]] = [
-            next[group.key][index],
-            next[group.key][from],
-        ];
-        mediaLoaderWriteState(node, next);
-        mediaLoaderSyncGroup(node, group, next);
+        const items = mediaLoaderReadItems(node, group);
+        const moving = items[from];
+        if (!moving) return;
+        // The entire target card is the hit area. A plain swap is all a reorder
+        // needs, and it works the same for files and wired cards because the
+        // order property is type-agnostic.
+        items.splice(from, 1);
+        items.splice(index, 0, moving);
+        mediaLoaderWriteItems(node, group, items);
+        mediaLoaderSyncGroup(node, group);
     });
     return card;
 }
 
-function mediaLoaderSyncGroup(node, group, state = mediaLoaderReadState(node)) {
+function mediaLoaderSyncGroup(node, group, items = mediaLoaderReadItems(node, group)) {
     const panel = node?.__h3MediaLoaderPanel;
     const list = panel?.querySelector?.(`[data-media-loader-section="${group.type}"] .h3-media-loader-list`);
     if (!list) return;
-    const entries = state[group.key] || [];
     const cards = new Map([...list.querySelectorAll(".h3-media-loader-card")]
-        .map((card) => [card.dataset.filename, card]));
+        .map((card) => [card.dataset.itemKey, card]));
     list.querySelectorAll(".h3-media-loader-empty").forEach((empty) => empty.remove());
 
-    for (const [filename, card] of cards) {
-        if (!entries.includes(filename)) {
-            if (card.__h3MediaLoaderAudio === mediaLoaderActiveAudio) {
-                card.__h3MediaLoaderAudio.pause();
-                mediaLoaderActiveAudio = null;
-            }
-            card.remove();
+    const wanted = new Set(items.map((item) => mediaLoaderItemKey(item)));
+    for (const [key, card] of cards) {
+        if (wanted.has(key)) continue;
+        if (card.__h3MediaLoaderAudio === mediaLoaderActiveAudio) {
+            card.__h3MediaLoaderAudio.pause();
+            mediaLoaderActiveAudio = null;
         }
+        card.remove();
     }
-    if (!entries.length) {
+    if (!items.length) {
         const empty = document.createElement("div");
         empty.className = "h3-media-loader-empty";
         empty.textContent = TEXT.mediaLoaderEmpty;
@@ -10831,28 +11355,52 @@ function mediaLoaderSyncGroup(node, group, state = mediaLoaderReadState(node)) {
         return;
     }
     let activeIndex = 0;
-    entries.forEach((filename, index) => {
-        const enabled = !state.disabled[group.key].includes(filename);
-        if (enabled) activeIndex += 1;
-        const card = cards.get(filename) || mediaLoaderCreateCard(node, group, filename);
-        mediaLoaderUpdateCard(card, group, filename, index, enabled, activeIndex);
+    items.forEach((item, index) => {
+        const key = mediaLoaderItemKey(item);
+        if (item.enabled !== false) activeIndex += 1;
+        const card = cards.get(key) || mediaLoaderCreateCard(node, group, item);
+        // A wired card may gain a previewable artifact after 获取预览; refresh
+        // only the thumbnail in place so the wire, order and hover state stay.
+        mediaLoaderRefreshCardPreview(node, group, card, item);
+        mediaLoaderUpdateCard(card, group, item, index, item.enabled !== false, activeIndex);
         // Appending an existing card only moves it. Its image/video element stays
         // alive, so reordering another group cannot reload or flash previews.
         list.append(card);
     });
 }
 
+// Replace a pending wired thumbnail once its artifact appears (or changes).
+// File cards keep their element for the process lifetime: re-creating them on
+// every render would re-download every image after each reorder.
+function mediaLoaderRefreshCardPreview(node, group, card, item) {
+    if (item.kind !== "wired") return;
+    const url = mediaLoaderItemPreviewUrl(item, group.type);
+    if (!url || card.__h3MediaLoaderPreviewUrl === url) return;
+    const previous = card.__h3MediaLoaderThumb;
+    const thumb = mediaLoaderItemPreview(item, group.type);
+    if (previous) previous.replaceWith(thumb);
+    else card.prepend(thumb);
+    card.__h3MediaLoaderThumb = thumb;
+    card.__h3MediaLoaderPreviewUrl = url;
+    if (group.type === "audio") {
+        const play = card.querySelector(".h3-media-loader-play");
+        // Rebinding hands the button the new <audio>; the old element and its
+        // listeners are dropped with the previous thumbnail.
+        mediaLoaderBindAudioCard(card, play, thumb.__h3MediaLoaderAudio);
+    }
+}
+
 function mediaLoaderRender(node) {
     const panel = node?.__h3MediaLoaderPanel;
     if (!panel) return;
-    const state = mediaLoaderReadState(node);
-    const total = MEDIA_LOADER_GROUPS.reduce((sum, group) => sum + (state[group.key]?.length || 0), 0);
-    const enabled = MEDIA_LOADER_GROUPS.reduce((sum, group) => sum + state[group.key].filter((filename) => !state.disabled[group.key].includes(filename)).length, 0);
+    const groups = MEDIA_LOADER_GROUPS.map((group) => [group, mediaLoaderReadItems(node, group)]);
+    const total = groups.reduce((sum, [, items]) => sum + items.length, 0);
+    const enabled = groups.reduce((sum, [, items]) => sum + items.filter((item) => item.enabled !== false).length, 0);
     if (node.__h3MediaLoaderCount) {
         node.__h3MediaLoaderCount.textContent = `${enabled}/${total}`;
         node.__h3MediaLoaderCount.title = ZH_BROWSER ? "\u542f\u7528\u6570\u91cf / \u7d20\u6750\u603b\u6570" : "Enabled / total media";
     }
-    for (const group of MEDIA_LOADER_GROUPS) mediaLoaderSyncGroup(node, group, state);
+    for (const [group, items] of groups) mediaLoaderSyncGroup(node, group, items);
     mediaLoaderResize(node);
 }
 
@@ -10989,14 +11537,36 @@ function installMediaLoaderStyles() {
       .h3-media-loader-card:hover .h3-media-loader-toggle, .h3-media-loader-card:focus-within .h3-media-loader-toggle { opacity:1; visibility:visible; transform:scale(1); }
       .h3-media-loader-toggle:hover { background:#59636b; color:#fff; }
       .h3-media-loader-toggle:focus-visible { outline:1px solid #9aa6ae; outline-offset:1px; }
+      .h3-media-loader-toolbar-actions { display:flex; align-items:center; gap:6px; flex:0 0 auto; }
+      .h3-media-loader-preview { border:1px solid #444; border-radius:4px; background:#2a2a2a; color:#ddd; padding:4px 8px; cursor:pointer; font-size:11px; line-height:1.35; transition:background .14s ease, border-color .14s ease, color .14s ease, opacity .14s ease; }
+      .h3-media-loader-preview:hover { background:#333; border-color:#666; color:#fff; }
+      .h3-media-loader-preview:disabled { cursor:progress; opacity:.55; }
+      .h3-media-loader-wired-mark { position:absolute; right:-8px; bottom:-8px; z-index:4; display:none; width:16px; height:16px; padding:0; opacity:.82; cursor:help; background:center / 12px 12px no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%237ea6cb' stroke-width='1.7' stroke-linecap='round'%3E%3Cpath d='M3 13C3 6.2 10.8 9.8 13 3'/%3E%3C/svg%3E"); }
+      .h3-media-loader-card.is-wired .h3-media-loader-wired-mark { display:block; }
+      .h3-media-loader-card.is-disabled .h3-media-loader-wired-mark { opacity:.3; }
+      .h3-media-loader-card.is-wired .h3-media-loader-label,
+      .h3-media-loader-card.is-wired .h3-media-loader-duration,
+      .h3-media-loader-card.is-wired .h3-media-loader-play { right:10px; }
     `;
 }
 
 function installMediaLoaderNode(nodeType, nodeData) {
-    if (nodeData?.name !== MEDIA_LOADER_CLASS) return;
-    if (nodeType.prototype.__h3EasyMediaLoaderInstalled) return;
-    nodeType.prototype.__h3EasyMediaLoaderInstalled = true;
+    const advanced = nodeData?.name === MEDIA_LOADER_ADVANCED_CLASS;
+    if (!advanced && nodeData?.name !== MEDIA_LOADER_CLASS) return;
+    const marker = advanced ? "__h3EasyMediaLoaderAdvancedInstalled" : "__h3EasyMediaLoaderInstalled";
+    if (nodeType.prototype[marker]) return;
+    nodeType.prototype[marker] = true;
     installMediaLoaderStyles();
+    if (advanced) {
+        // The subclass declares 45 pairs of transport sockets for wired media.
+        // They exist only in the submitted prompt, exactly like the main node's
+        // virtual media transport, so they must never render as green dots.
+        pruneTransportInputs(nodeData);
+        if (nodeType?.nodeData && nodeType.nodeData !== nodeData) pruneTransportInputs(nodeType.nodeData);
+        if (nodeType?.prototype?.constructor?.nodeData && nodeType.prototype.constructor.nodeData !== nodeData) {
+            pruneTransportInputs(nodeType.prototype.constructor.nodeData);
+        }
+    }
     const originalPasteFiles = nodeType.prototype.pasteFiles;
     nodeType.prototype.pasteFiles = function pasteFilesH3MediaLoader(files) {
         const list = Array.from(files || []);
@@ -11006,8 +11576,15 @@ function installMediaLoaderNode(nodeType, nodeData) {
     const setup = (node) => {
         if (!node || node.__h3MediaLoaderSetup || typeof node.addDOMWidget !== "function") return;
         node.__h3MediaLoaderSetup = true;
+        // Same pruning as the plain loader, but the advanced node also owns a
+        // visible `media` input that must survive: the transport regex only
+        // matches media_<n>/media_type_<n>, so `media` is left alone.
+        // `force` is required: the default guard only lets isTarget() nodes
+        // through, and this loader is not one of them.
+        pruneTransportInputsFromNode(node, { force: true });
         const stateWidget = getWidget(node, "media_state");
         mediaLoaderHideStateWidget(stateWidget);
+        mediaLoaderHideStateWidget(getWidget(node, "media_slots"));
         const panel = document.createElement("div");
         panel.className = "h3-media-loader-panel";
         panel.dataset.dropLabel = TEXT.mediaLoaderDrop;
@@ -11046,7 +11623,26 @@ function installMediaLoaderNode(nodeType, nodeData) {
             }, { once: true });
             input.click();
         });
-        toolbar.append(heading, upload);
+        const actions = document.createElement("div");
+        actions.className = "h3-media-loader-toolbar-actions";
+        actions.append(upload);
+        if (advanced) {
+            // Manual only: fetching previews queues real work, so it must never
+            // happen just because a wire was dropped or a workflow was opened.
+            const fetchPreview = document.createElement("button");
+            fetchPreview.type = "button";
+            fetchPreview.className = "h3-media-loader-preview";
+            fetchPreview.textContent = TEXT.mediaLoaderFetchPreview;
+            fetchPreview.title = TEXT.mediaLoaderFetchPreview;
+            fetchPreview.addEventListener("click", (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                mediaLoaderFetchPreviews(node).catch((error) => console.error("Media Loader preview fetch failed", error));
+            });
+            node.__h3MediaLoaderFetchPreview = fetchPreview;
+            actions.append(fetchPreview);
+        }
+        toolbar.append(heading, actions);
         const groups = document.createElement("div");
         groups.className = "h3-media-loader-groups";
         panel.append(toolbar, groups);
@@ -11093,9 +11689,40 @@ function installMediaLoaderNode(nodeType, nodeData) {
         const result = originalAdded?.apply(this, arguments);
         localizeNodeInstance(this);
         setup(this);
+        if (advanced) {
+            pruneTransportInputsFromNode(this, { force: true });
+            // A restored workflow may already have a native wire sitting on the
+            // visible Media input; adopt it into the library the same way a
+            // fresh drop is handled so both look identical after loading.
+            const mediaInputIndex = getMediaInputIndex(this);
+            if (mediaInputIndex >= 0 && this.inputs?.[mediaInputIndex]?.link != null) {
+                scheduleNativeMediaConnectionConversion(this, mediaInputIndex);
+            }
+        }
         mediaLoaderRender(this);
         return result;
     };
+    if (advanced) {
+        // Only the advanced loader converts wires: the plain loader has no media
+        // input, and the H3 nodes already install their own handler.
+        const originalConnectInput = nodeType.prototype.onConnectInput;
+        nodeType.prototype.onConnectInput = function onConnectInputH3MediaLoaderAdvanced(
+            inputIndex, type, output, originNode, originSlot
+        ) {
+            if (rejectsMixedMediaConnection(this, inputIndex, output, originNode, originSlot)) return false;
+            return originalConnectInput?.apply(this, arguments);
+        };
+        const originalAdvancedConnectionsChange = nodeType.prototype.onConnectionsChange;
+        nodeType.prototype.onConnectionsChange = function onConnectionsChangeH3MediaLoaderAdvanced(type, index, connected, linkInfo) {
+            const result = originalAdvancedConnectionsChange?.apply(this, arguments);
+            const input = this.inputs?.[Number(index)];
+            if (!this.__h3VirtualWireClearing && /^media(?:_\d+)?$/i.test(String(input?.name || ""))) {
+                if (connected) scheduleNativeMediaConnectionConversion(this, Number(index), linkInfo);
+                mediaLoaderRender(this);
+            }
+            return result;
+        };
+    }
     const originalConfigure = nodeType.prototype.onConfigure;
     nodeType.prototype.onConfigure = function onConfigureH3MediaLoader(info) {
         const result = originalConfigure?.apply(this, arguments);
