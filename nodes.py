@@ -2843,6 +2843,167 @@ class MiniMaxH3EasyMediaLoader:
         return (MiniMaxH3MediaBundle(tuple(items)),)
 
 
+MEDIA_LOADER_ADVANCED_MAX_LINKS = MAX_MEDIA * 3
+
+# Extension table for plan entries that name a file. Keep in sync with the
+# frontend's MEDIA_LOADER extension sets.
+_MEDIA_LOADER_IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+_MEDIA_LOADER_VIDEO_EXT = (".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v")
+_MEDIA_LOADER_AUDIO_EXT = (".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac")
+
+
+def _media_loader_type_for_name(filename: str) -> str:
+    """Infer the media kind from a filename, defaulting to image."""
+    name = str(filename or "").lower()
+    if name.endswith(_MEDIA_LOADER_AUDIO_EXT):
+        return "audio"
+    if name.endswith(_MEDIA_LOADER_VIDEO_EXT):
+        return "video"
+    return "image"
+
+
+def _media_loader_advanced_plan(value: Any) -> list[dict[str, Any]] | None:
+    """Parse the frontend-executed slot plan.
+
+    ``None`` means "no plan was sent" and the caller must fall back to the
+    original file-only behaviour, so workflows saved by the plain Media Loader
+    keep running unchanged. ``[]`` is a real, empty plan (everything disabled).
+
+    Entries are either ``{"f": "<input-relative filename>"}`` or
+    ``{"l": <1-based media_N transport index>}``. Anything malformed is
+    dropped rather than raising: a stale plan must never brick a workflow.
+    """
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            value = json.loads(text)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(value, list):
+        return None
+    plan: list[dict[str, Any]] = []
+    for raw in value:
+        if not isinstance(raw, Mapping):
+            continue
+        if "f" in raw:
+            filename = str(raw.get("f") or "").strip()
+            if filename:
+                plan.append({"f": filename})
+            continue
+        try:
+            index = int(raw.get("l") or 0)
+        except (TypeError, ValueError):
+            continue
+        if index > 0:
+            plan.append({"l": index})
+    return plan
+
+
+class MiniMaxH3EasyMediaLoaderAdvanced(MiniMaxH3EasyMediaLoader):
+    """Media Loader that also accepts wired IMAGE/VIDEO/AUDIO media.
+
+    The plain Media Loader is a pure file library: everything it emits comes
+    from ComfyUI's input directory. This subclass keeps that library intact and
+    adds a real ``media`` input plus hidden transport slots, so media produced
+    by other nodes (image sources, preview/save nodes, processing chains) can be
+    managed, reordered and disabled from the same canvas panel.
+
+    The exact execution order is decided by the frontend and shipped in the
+    hidden ``media_slots`` string, because file cards and wired cards share one
+    per-type ordering and only the frontend knows it. Without that plan (older
+    workflow, or a workflow saved by the plain loader) the base implementation
+    runs unchanged.
+    """
+
+    CATEGORY = "MiniMax H3 Easy"
+    FUNCTION = "load"
+    RETURN_TYPES = (MEDIA_BUNDLE_TYPE,)
+    RETURN_NAMES = ("media_bundle",)
+    DESCRIPTION = (
+        "Media library that also accepts wired media. Uploaded files and connected "
+        "IMAGE/VIDEO/AUDIO inputs share one per-type order, can be disabled, and can "
+        "be previewed on demand. Disabled media is neither loaded nor executed upstream."
+    )
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        base = super().INPUT_TYPES()
+        optional: dict[str, Any] = {
+            # Visible drop point for wired media. Optional so the node stays
+            # usable as a plain library when nothing is connected.
+            "media": ("*",),
+            # The frontend removes these from the node instance and re-adds
+            # them in the submitted prompt only, exactly like the main node's
+            # virtual media transport.
+            "media_slots": ("STRING", {"default": "", "hidden": True}),
+        }
+        for index in range(1, MEDIA_LOADER_ADVANCED_MAX_LINKS + 1):
+            optional[f"media_{index}"] = ("*", {"hidden": True})
+            optional[f"media_type_{index}"] = ("STRING", {"default": "", "hidden": True})
+        return {
+            "required": base["required"],
+            "optional": optional,
+        }
+
+    @classmethod
+    def IS_CHANGED(cls, media_state="", media_slots="", **_kwargs):
+        plan = _media_loader_advanced_plan(media_slots)
+        if plan and any("l" in entry for entry in plan):
+            # Wired media arrives as live objects whose identity ComfyUI cannot
+            # fingerprint, so a plan that loads any of them must not be cached.
+            return float("nan")
+        # File-only plan: reuse the base mtime signature so an unchanged
+        # library still hits the cache.
+        return super().IS_CHANGED(media_state=media_state)
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, media_state="", media_slots="", **_kwargs):
+        plan = _media_loader_advanced_plan(media_slots)
+        if plan is None:
+            return super().VALIDATE_INPUTS(media_state=media_state)
+        # Wired entries are resolved by ComfyUI itself; only the files listed
+        # in this plan get the input-directory containment check.
+        for entry in plan:
+            filename = entry.get("f")
+            if not filename:
+                continue
+            try:
+                _media_loader_input_path(filename)
+            except ValueError as exc:
+                return str(exc)
+        return True
+
+    def load(self, media_state="", media_slots="", **kwargs):
+        plan = _media_loader_advanced_plan(media_slots)
+        if plan is None:
+            return super().load(media_state=media_state)
+        items: list[_MediaInput] = []
+        input_index = 0
+        for entry in plan:
+            if "f" in entry:
+                filename = entry["f"]
+                path = _media_loader_input_path(filename)
+                media_type = _media_loader_type_for_name(filename)
+                if media_type == "image":
+                    value = nodes.LoadImage().load_image(filename)[0]
+                elif media_type == "audio":
+                    value = _media_loader_load_audio(path)
+                else:
+                    value = _media_loader_load_video(path)
+            else:
+                index = int(entry["l"])
+                value = kwargs.get(f"media_{index}")
+                if value is None:
+                    continue
+                declared = str(kwargs.get(f"media_type_{index}") or "").strip().lower()
+                media_type = declared if declared in {"image", "video", "audio"} else _infer_media_type(value)
+            input_index += 1
+            items.append(_MediaInput(input_index, media_type, value))
+        return (MiniMaxH3MediaBundle(tuple(items)),)
+
+
 class MiniMaxH3EasyMediaBridge:
     CATEGORY = "MiniMax H3 Easy"
     FUNCTION = "pack"
