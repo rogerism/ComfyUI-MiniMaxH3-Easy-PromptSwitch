@@ -163,6 +163,9 @@ const MEDIA_LOADER_GROUPS = Object.freeze([
 const MEDIA_LOADER_INTERNAL_DRAG_TYPE = "application/x-h3-media-loader-type";
 let mediaLoaderInternalDrag = null;
 let mediaLoaderActiveAudio = null;
+// True from beforeConfigureGraph until the whole graph is configured. Nodes
+// created after the loader still hold their combo defaults while it renders.
+let mediaLoaderGraphConfiguring = false;
 const MIN_SECONDS = 0.2;
 const MAX_SECONDS = 30;
 const PROMPT_HISTORY_LIMIT = 120;
@@ -3508,10 +3511,28 @@ function mediaLoaderWiredSource(item) {
     return app.graph?.getNodeById?.(Number(item.sourceId)) || null;
 }
 
+// While a workflow is being configured, nodes that have not been configured
+// yet still carry their creation defaults (for LoadImage, the first file in
+// input/, i.e. the alphabetically first option). Reading those defaults stamps
+// the wrong picture onto every wired card, and the panel never repaints once
+// the remaining nodes are configured. Treat every wired source as unreadable
+// until the configure pass finishes; afterConfigureGraph repaints the panels.
+function mediaLoaderGraphIsConfiguring() {
+    return mediaLoaderGraphConfiguring || app?.configuringGraph === true;
+}
+
+function refreshMediaLoaderPreviews() {
+    for (const node of app.graph?._nodes || []) {
+        if (isMediaLoaderAdvanced(node)) mediaLoaderRender(node);
+    }
+}
+
 // A wired card needs a URL to show anything. Prefer the source's own file
 // widget (direct loader); fall back to the artifact a downstream preview or
 // save node already wrote, which is what the 获取预览 button fills in.
 function mediaLoaderWiredAsset(item) {
+    if (item?.kind !== "wired") return null;
+    if (mediaLoaderGraphIsConfiguring()) return null;
     const source = mediaLoaderWiredSource(item);
     if (!source) return null;
     const direct = sourceAssetDescriptor(source, item.type);
@@ -3522,6 +3543,8 @@ function mediaLoaderWiredAsset(item) {
 function mediaLoaderItemLabel(item) {
     if (item?.kind === "wired") {
         const source = mediaLoaderWiredSource(item);
+        // Do not flash the unconfigured combo default as the card's name.
+        if (mediaLoaderGraphIsConfiguring()) return sourceLabel(source);
         return sourceFilename(source, item.type) || sourceLabel(source);
     }
     return String(item?.filename || "");
@@ -11744,6 +11767,14 @@ function installMediaLoaderNode(nodeType, nodeData) {
         mediaLoaderRender(this);
         return result;
     };
+    const originalGraphConfigured = nodeType.prototype.onGraphConfigured;
+    nodeType.prototype.onGraphConfigured = function onGraphConfiguredH3MediaLoader() {
+        const result = originalGraphConfigured?.apply(this, arguments);
+        // Clipboard paste configures nodes one by one; repaint once the whole
+        // pasted set exists so wired cards can resolve their sources.
+        mediaLoaderRender(this);
+        return result;
+    };
     const originalResize = nodeType.prototype.onResize;
     nodeType.prototype.onResize = function onResizeH3MediaLoader(size) {
         const result = originalResize?.apply(this, arguments);
@@ -12668,6 +12699,20 @@ app.registerExtension({
     name: "MiniMaxH3Easy",
     setup() {
         install();
+    },
+    beforeConfigureGraph() {
+        mediaLoaderGraphConfiguring = true;
+    },
+    afterConfigureGraph() {
+        mediaLoaderGraphConfiguring = false;
+        refreshMediaLoaderPreviews();
+    },
+    afterLoadGraph() {
+        mediaLoaderGraphConfiguring = false;
+        refreshMediaLoaderPreviews();
+    },
+    onGraphLoadError() {
+        mediaLoaderGraphConfiguring = false;
     },
     beforeRegisterNodeDef(nodeType, nodeData) {
         localizeNodeDefinition(nodeData);
