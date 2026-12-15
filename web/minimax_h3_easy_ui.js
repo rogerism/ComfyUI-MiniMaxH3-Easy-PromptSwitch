@@ -9398,6 +9398,11 @@ function ensurePromptEditor(node) {
         },
         margin: 10,
         serialize: false,
+        // ComfyUI 右侧栏「参数」页会把节点 widget 按侧栏宽度重新渲染一份，
+        // 其 WidgetLegacy.draw() 会执行 C.width = parentElement.clientWidth，
+        // 把本控件的宽度字段改成侧栏宽度（约 271），节点内的控件随之变窄。
+        // hideInPanel 让该控件不出现在侧栏列表里，从源头避免这次宽度覆写。
+        hideInPanel: true,
         getMinHeight: () => 50,
         afterResize: () => {
             applyNativeEditorTheme(wrap);
@@ -11666,6 +11671,9 @@ function installMediaLoaderNode(nodeType, nodeData) {
             getValue: () => String(getWidget(node, "media_state")?.value || ""),
             setValue: (value) => { const widget = getWidget(node, "media_state"); if (widget) widget.value = String(value || ""); mediaLoaderRender(node); },
             serialize: false,
+            // 同 h3_prompt_mentions：避免侧栏按自身的宽度重新渲染本控件，
+            // 导致 WidgetLegacy.draw() 把节点内的媒体面板压窄。
+            hideInPanel: true,
             getMinHeight: () => Math.max(1, Number(node.__h3MediaLoaderMinWidgetHeight) || 48),
             afterResize: () => mediaLoaderResize(node),
         });
