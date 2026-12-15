@@ -262,6 +262,10 @@ const TEXT = {
     mediaLoaderEmpty: ZH_BROWSER ? "\u6682\u65e0\u5a92\u4f53" : "No media",
     mediaLoaderLimit: ZH_BROWSER ? "\u5df2\u8fbe\u8be5\u5206\u533a\u4e0a\u9650" : "This section is full",
     mediaLoaderUnsupported: ZH_BROWSER ? "\u53ea\u652f\u6301\u56fe\u7247\u3001\u97f3\u9891\u6216\u89c6\u9891\u6587\u4ef6" : "Only image, audio, and video files are supported",
+    mediaViewerPreview: ZH_BROWSER ? "\u5a92\u4f53\u9884\u89c8" : "Media preview",
+    mediaViewerClose: ZH_BROWSER ? "\u5173\u95ed" : "Close",
+    mediaViewerOpenOriginal: ZH_BROWSER ? "\u6253\u5f00\u539f\u6587\u4ef6\u2197" : "Open original \u2197",
+    mediaViewerLocation: ZH_BROWSER ? "\u4f4d\u7f6e" : "Location",
     outputTitle: ZH_BROWSER ? "MiniMax H3 Easy \u8f93\u51fa" : "MiniMax H3 Easy Output",
     samplerTitle: ZH_BROWSER ? "MiniMax H3 Easy \u91c7\u6837" : "MiniMax H3 Easy Sample",
     selfLiftTitle: "MiniMax H3 Easy SelfLift",
@@ -11112,6 +11116,7 @@ function mediaLoaderUpdateCard(card, group, item, index, enabled, activeIndex) {
     card.dataset.kind = item.kind;
     card.dataset.itemLabel = label;
     card.title = mediaLoaderCardTitle(card, label);
+    card.__h3MediaLoaderPreview = mediaLoaderPreviewDescriptor(item, group.type);
     card.classList.toggle("is-wired", item.kind === "wired");
     card.classList.toggle("is-disabled", !enabled);
     const tag = card.querySelector(".h3-media-loader-tag");
@@ -11849,6 +11854,389 @@ function installMediaSplitterNode(nodeType, nodeData) {
     };
 }
 
+// ---------------------------------------------------------------------------
+// Media Loader viewer.
+// Ctrl + hover peeks at a thumbnail (image or the first frame of a video,
+// never playing) and closes again on its own; clicking a card opens a
+// persistent viewer for images, audio and video that only closes on request.
+// ---------------------------------------------------------------------------
+
+const MEDIA_VIEWER_CLICK_TOLERANCE = 6;
+let mediaViewerState = null;
+let mediaViewerPointer = { x: -1, y: -1 };
+let mediaViewerPress = null;
+
+function mediaLoaderDisplayPath(storage, subfolder, filename) {
+    const folder = String(subfolder || "").replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+    const base = String(storage || "input");
+    const name = String(filename || "").replaceAll("\\", "/").replace(/^\/+/, "");
+    return `${base}/${folder ? `${folder}/` : ""}${name}`;
+}
+
+function mediaLoaderPreviewDescriptor(item, type) {
+    const url = mediaLoaderItemPreviewUrl(item, type);
+    if (!url) return null;
+    if (item?.kind === "wired") {
+        const asset = mediaLoaderWiredAsset(item);
+        const filename = String(asset?.filename || "").replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+        if (!filename) return null;
+        return {
+            url,
+            type,
+            filename: filename.split("/").pop() || filename,
+            path: mediaLoaderDisplayPath(asset?.storage, asset?.subfolder, filename),
+            label: mediaLoaderItemLabel(item),
+        };
+    }
+    const filename = String(item?.filename || "").replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+    if (!filename) return null;
+    const parts = filename.split("/");
+    const name = parts.pop() || filename;
+    return {
+        url,
+        type,
+        filename: name,
+        path: mediaLoaderDisplayPath("input", parts.join("/"), name),
+        label: filename,
+    };
+}
+
+function installMediaViewerStyles() {
+    if (document.getElementById("h3-media-viewer-styles")) return;
+    const style = document.createElement("style");
+    style.id = "h3-media-viewer-styles";
+    style.textContent = `
+      .h3-media-viewer-root { position: fixed; inset: 0; z-index: 10095; pointer-events: none; }
+      .h3-media-peek { position: fixed; left: 0; top: 0; z-index: 1; pointer-events: none; overflow: hidden; border: 1px solid rgba(255,255,255,.16); border-radius: 10px; background: #0d0e10; box-shadow: 0 18px 48px rgba(0,0,0,.6); }
+      .h3-media-peek[hidden], .h3-media-viewer[hidden] { display: none !important; }
+      .h3-media-peek:not(.is-ready) { visibility: hidden; }
+      .h3-media-peek img, .h3-media-peek video { display: block; width: auto; height: auto; max-width: min(860px, 78vw); max-height: min(860px, 84vh); object-fit: contain; background: #0d0e10; }
+      .h3-media-viewer { position: fixed; inset: 0; z-index: 2; display: flex; align-items: center; justify-content: center; padding: 24px; box-sizing: border-box; pointer-events: auto; font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, -apple-system, sans-serif; }
+      .h3-media-viewer-backdrop { position: absolute; inset: 0; background: rgba(0,0,0,.66); }
+      .h3-media-viewer-dialog { position: relative; display: flex; flex-direction: column; min-width: min(300px, calc(100vw - 48px)); max-width: calc(100vw - 48px); max-height: calc(100vh - 48px); overflow: hidden; border: 1px solid rgba(255,255,255,.14); border-radius: 12px; background: #1b1c20; color: #e6e6e6; box-shadow: 0 28px 72px rgba(0,0,0,.66), inset 0 1px 0 rgba(255,255,255,.05); }
+      .h3-media-viewer-close { position: absolute; top: 8px; right: 8px; z-index: 3; width: 28px; height: 28px; padding: 0; border: 1px solid transparent; border-radius: 8px; background: rgba(20,21,24,.72); color: rgba(230,230,230,.72); cursor: pointer; font: inherit; font-size: 19px; font-weight: 500; line-height: 1; display: flex; align-items: center; justify-content: center; transition: background .15s ease, border-color .15s ease, color .15s ease; }
+      .h3-media-viewer-close:hover, .h3-media-viewer-close:focus-visible { border-color: rgba(168,199,250,.36); background: rgba(168,199,250,.16); color: #fff; outline: none; }
+      .h3-media-viewer-stage { display: flex; align-items: center; justify-content: center; min-width: 0; min-height: 120px; padding: 16px; box-sizing: border-box; overflow: auto; background: #111214; }
+      .h3-media-viewer-stage > img, .h3-media-viewer-stage > video { display: block; width: auto; height: auto; max-width: min(82vw, 1180px); max-height: calc(100vh - 190px); object-fit: contain; border-radius: 6px; background: #0b0c0d; }
+      .h3-media-viewer-audio { display: flex; flex-direction: column; align-items: center; gap: 14px; width: min(440px, 74vw); padding: 26px 10px 12px; box-sizing: border-box; }
+      .h3-media-viewer-wave { display: flex; align-items: center; justify-content: center; gap: 7px; height: 84px; }
+      .h3-media-viewer-wave i { display: block; width: 7px; height: var(--h3-viewer-bar-height, 50%); border-radius: 4px; background: linear-gradient(180deg, #45d6c2, #2fa796); }
+      .h3-media-viewer-audio audio { width: 100%; }
+      .h3-media-viewer-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex: 0 0 auto; padding: 10px 14px; border-top: 1px solid rgba(255,255,255,.09); background: #1b1c20; }
+      .h3-media-viewer-meta { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+      .h3-media-viewer-name { overflow: hidden; color: #ededed; font-size: 13px; font-weight: 600; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }
+      .h3-media-viewer-path { overflow: hidden; color: #8b919c; font-size: 11px; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }
+      .h3-media-viewer-open { flex: 0 0 auto; padding: 5px 10px; border: 1px solid rgba(168,199,250,.34); border-radius: 7px; background: rgba(168,199,250,.1); color: #cfe0fd; font-size: 12px; font-weight: 500; line-height: 1.35; text-decoration: none; white-space: nowrap; transition: background .15s ease, border-color .15s ease, color .15s ease; }
+      .h3-media-viewer-open:hover, .h3-media-viewer-open:focus-visible { border-color: rgba(168,199,250,.6); background: rgba(168,199,250,.2); color: #fff; outline: none; }
+    `;
+    document.head.append(style);
+}
+
+function ensureMediaViewer() {
+    if (mediaViewerState?.root?.isConnected) return mediaViewerState;
+    const root = document.createElement("div");
+    root.className = "h3-media-viewer-root";
+
+    const peek = document.createElement("div");
+    peek.className = "h3-media-peek";
+    peek.hidden = true;
+    const peekStage = document.createElement("div");
+    peekStage.className = "h3-media-peek-stage";
+    peek.append(peekStage);
+
+    const modal = document.createElement("div");
+    modal.className = "h3-media-viewer";
+    modal.hidden = true;
+    const backdrop = document.createElement("div");
+    backdrop.className = "h3-media-viewer-backdrop";
+    const dialog = document.createElement("div");
+    dialog.className = "h3-media-viewer-dialog";
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.setAttribute("aria-label", TEXT.mediaViewerPreview);
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "h3-media-viewer-close";
+    close.textContent = "\u00d7";
+    close.title = TEXT.mediaViewerClose;
+    close.setAttribute("aria-label", TEXT.mediaViewerClose);
+    const stage = document.createElement("div");
+    stage.className = "h3-media-viewer-stage";
+    const footer = document.createElement("div");
+    footer.className = "h3-media-viewer-footer";
+    const meta = document.createElement("div");
+    meta.className = "h3-media-viewer-meta";
+    const name = document.createElement("div");
+    name.className = "h3-media-viewer-name";
+    const path = document.createElement("div");
+    path.className = "h3-media-viewer-path";
+    meta.append(name, path);
+    const openLink = document.createElement("a");
+    openLink.className = "h3-media-viewer-open";
+    openLink.target = "_blank";
+    openLink.rel = "noopener noreferrer";
+    openLink.textContent = TEXT.mediaViewerOpenOriginal;
+    footer.append(meta, openLink);
+    dialog.append(close, stage, footer);
+    modal.append(backdrop, dialog);
+    root.append(peek, modal);
+    document.body.append(root);
+
+    backdrop.addEventListener("click", closeMediaViewer);
+    close.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        closeMediaViewer();
+    });
+
+    mediaViewerState = { root, peek, peekStage, modal, stage, name, path, openLink, peekKey: "", peekMedia: null };
+    return mediaViewerState;
+}
+
+function mediaLoaderPeekSource(target) {
+    const element = target instanceof Element ? target : target?.parentElement || null;
+    const thumb = element?.closest?.(".h3-media-loader-thumb");
+    if (!thumb) return null;
+    const media = thumb.querySelector(":scope > img, :scope > video");
+    if (!media) return null;
+    const url = media.currentSrc || media.src || "";
+    if (!url) return null;
+    if (media.tagName === "IMG") {
+        if (!media.complete || !media.naturalWidth) return null;
+        return { type: "image", url, key: `image|${url}` };
+    }
+    if (media.tagName === "VIDEO") {
+        if (!media.readyState || !media.videoWidth) return null;
+        return { type: "video", url, key: `video|${url}` };
+    }
+    return null;
+}
+
+function positionMediaPeek(x, y) {
+    const state = mediaViewerState;
+    if (!state || state.peek.hidden) return;
+    const rect = state.peek.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const margin = 8;
+    const gap = 18;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    let left = x + gap;
+    let top = y + gap;
+    if (left + rect.width > vw - margin) left = x - gap - rect.width;
+    if (top + rect.height > vh - margin) top = y - gap - rect.height;
+    left = Math.max(margin, Math.min(left, Math.max(margin, vw - margin - rect.width)));
+    top = Math.max(margin, Math.min(top, Math.max(margin, vh - margin - rect.height)));
+    state.peek.style.left = `${Math.round(left)}px`;
+    state.peek.style.top = `${Math.round(top)}px`;
+}
+
+function showMediaPeek(source, x, y) {
+    const state = ensureMediaViewer();
+    if (state.peekKey === source.key && state.peekMedia) {
+        positionMediaPeek(x, y);
+        return;
+    }
+    if (state.peekMedia) {
+        state.peekMedia.removeAttribute("src");
+        try { state.peekMedia.load?.(); } catch {}
+        state.peekMedia = null;
+    }
+    state.peekKey = source.key;
+    state.peek.classList.remove("is-ready");
+    state.peek.hidden = false;
+    const media = document.createElement(source.type === "video" ? "video" : "img");
+    if (source.type === "video") {
+        // Cover only: muted and never played, so the peek shows the first frame.
+        media.muted = true;
+        media.playsInline = true;
+        media.preload = "auto";
+        media.controls = false;
+        media.disablePictureInPicture = true;
+    } else {
+        media.alt = "";
+        media.draggable = false;
+    }
+    const ready = () => {
+        if (state.peekKey !== source.key || state.peekMedia !== media) return;
+        state.peek.classList.add("is-ready");
+        positionMediaPeek(mediaViewerPointer.x, mediaViewerPointer.y);
+    };
+    media.addEventListener(source.type === "video" ? "loadeddata" : "load", ready, { once: true });
+    media.addEventListener("error", () => {
+        if (state.peekMedia === media) hideMediaPeek();
+    }, { once: true });
+    media.src = source.url;
+    state.peekMedia = media;
+    state.peekStage.replaceChildren(media);
+    positionMediaPeek(x, y);
+}
+
+function hideMediaPeek() {
+    const state = mediaViewerState;
+    if (!state?.peek || (state.peek.hidden && !state.peekMedia)) return;
+    state.peek.hidden = true;
+    state.peek.classList.remove("is-ready");
+    state.peekKey = "";
+    if (state.peekMedia) {
+        state.peekMedia.removeAttribute("src");
+        try { state.peekMedia.load?.(); } catch {}
+        state.peekMedia = null;
+    }
+    state.peekStage.replaceChildren();
+}
+
+function openMediaViewer(descriptor) {
+    if (!descriptor?.url) return;
+    const state = ensureMediaViewer();
+    hideMediaPeek();
+    if (!state.modal.hidden) closeMediaViewer();
+    if (mediaLoaderActiveAudio && !mediaLoaderActiveAudio.paused) mediaLoaderActiveAudio.pause();
+    const stage = state.stage;
+    stage.replaceChildren();
+    if (descriptor.type === "image") {
+        const image = document.createElement("img");
+        image.alt = "";
+        image.draggable = false;
+        image.src = descriptor.url;
+        stage.append(image);
+    } else if (descriptor.type === "video") {
+        const video = document.createElement("video");
+        video.controls = true;
+        video.autoplay = true;
+        video.playsInline = true;
+        video.preload = "auto";
+        video.src = descriptor.url;
+        stage.append(video);
+        video.play?.().catch(() => {});
+    } else if (descriptor.type === "audio") {
+        const wrap = document.createElement("div");
+        wrap.className = "h3-media-viewer-audio";
+        const wave = document.createElement("div");
+        wave.className = "h3-media-viewer-wave";
+        for (const height of [34, 62, 92, 54, 100, 72, 42]) {
+            const bar = document.createElement("i");
+            bar.style.setProperty("--h3-viewer-bar-height", `${height}%`);
+            wave.append(bar);
+        }
+        const audio = document.createElement("audio");
+        audio.controls = true;
+        audio.autoplay = true;
+        audio.preload = "auto";
+        audio.src = descriptor.url;
+        wrap.append(wave, audio);
+        stage.append(wrap);
+        audio.play?.().catch(() => {});
+    }
+    state.name.textContent = descriptor.filename || descriptor.label || "";
+    state.name.title = descriptor.label || descriptor.filename || "";
+    state.path.textContent = `${TEXT.mediaViewerLocation}  ${descriptor.path}`;
+    state.path.title = descriptor.path;
+    state.openLink.href = descriptor.url;
+    state.modal.hidden = false;
+}
+
+function closeMediaViewer() {
+    const state = mediaViewerState;
+    if (!state?.modal || state.modal.hidden) return;
+    state.modal.hidden = true;
+    state.stage.querySelectorAll("video, audio").forEach((media) => {
+        try { media.pause(); } catch {}
+        media.removeAttribute("src");
+        try { media.load(); } catch {}
+    });
+    state.stage.replaceChildren();
+    state.openLink.removeAttribute("href");
+    state.name.textContent = "";
+    state.name.removeAttribute("title");
+    state.path.textContent = "";
+    state.path.removeAttribute("title");
+}
+
+function installMediaViewer() {
+    if (typeof document === "undefined" || document.__h3MediaViewerInstalled) return;
+    document.__h3MediaViewerInstalled = true;
+    installMediaViewerStyles();
+    ensureMediaViewer();
+
+    document.addEventListener("pointermove", (event) => {
+        mediaViewerPointer = { x: event.clientX, y: event.clientY };
+        if (!mediaViewerState?.modal?.hidden) return;
+        if (!(event.ctrlKey || event.metaKey)) {
+            hideMediaPeek();
+            return;
+        }
+        const source = mediaLoaderPeekSource(event.target);
+        if (!source) {
+            hideMediaPeek();
+            return;
+        }
+        showMediaPeek(source, event.clientX, event.clientY);
+    }, true);
+
+    document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && mediaViewerState && !mediaViewerState.modal.hidden) {
+            event.preventDefault();
+            event.stopPropagation();
+            closeMediaViewer();
+            return;
+        }
+        if (event.key !== "Control" && event.key !== "Meta") return;
+        if (!mediaViewerState?.modal?.hidden) return;
+        // Pressing Ctrl while the cursor already rests on a thumbnail: resolve
+        // the media under the last known pointer position right away.
+        if (mediaViewerPointer.x < 0 || mediaViewerPointer.y < 0) return;
+        const hovered = document.elementFromPoint(mediaViewerPointer.x, mediaViewerPointer.y);
+        const source = mediaLoaderPeekSource(hovered);
+        if (source) showMediaPeek(source, mediaViewerPointer.x, mediaViewerPointer.y);
+    }, true);
+
+    document.addEventListener("keyup", (event) => {
+        if (event.key === "Control" || event.key === "Meta") hideMediaPeek();
+    }, true);
+
+    const dismissPeek = () => hideMediaPeek();
+
+    document.addEventListener("pointerdown", (event) => {
+        hideMediaPeek();
+        mediaViewerPress = null;
+        if (event.button !== 0) return;
+        if (mediaViewerState && !mediaViewerState.modal.hidden) return;
+        const target = event.target instanceof Element ? event.target : null;
+        const card = target?.closest?.(".h3-media-loader-card");
+        if (!card || target.closest("button, a, .h3-media-loader-wired-mark")) return;
+        const descriptor = card.__h3MediaLoaderPreview;
+        if (!descriptor?.url) return;
+        mediaViewerPress = { card, descriptor, x: event.clientX, y: event.clientY, pointerId: event.pointerId };
+    }, true);
+
+    document.addEventListener("pointerup", (event) => {
+        const press = mediaViewerPress;
+        mediaViewerPress = null;
+        if (!press || event.button !== 0 || event.pointerId !== press.pointerId) return;
+        // A drag (reorder) or any real movement is not a click.
+        if (Math.abs(event.clientX - press.x) > MEDIA_VIEWER_CLICK_TOLERANCE
+            || Math.abs(event.clientY - press.y) > MEDIA_VIEWER_CLICK_TOLERANCE) return;
+        if (!press.card.isConnected || mediaLoaderInternalDrag) return;
+        const target = event.target instanceof Element ? event.target : null;
+        if (target?.closest?.("button, a, .h3-media-loader-wired-mark")) return;
+        const descriptor = press.descriptor?.url ? press.descriptor : press.card.__h3MediaLoaderPreview;
+        if (!descriptor?.url) return;
+        openMediaViewer(descriptor);
+    }, true);
+
+    document.addEventListener("pointercancel", () => { mediaViewerPress = null; }, true);
+    document.addEventListener("dragstart", dismissPeek, true);
+    document.addEventListener("wheel", dismissPeek, { capture: true, passive: true });
+    document.addEventListener("scroll", dismissPeek, true);
+    document.addEventListener("contextmenu", dismissPeek, true);
+    window.addEventListener("blur", () => {
+        hideMediaPeek();
+        mediaViewerPress = null;
+    });
+    window.addEventListener("resize", dismissPeek);
+}
+
 function install() {
     if (installed) return;
     installed = true;
@@ -11857,6 +12245,7 @@ function install() {
     patchEditorKeyHandling();
     installNativeThemeWatcher();
     installMediaLoaderClipboardPaste();
+    installMediaViewer();
     for (const delay of [0, 100, 500, 1200]) setTimeout(() => patchCanvas(), delay);
     setTimeout(() => installQuickCreateCapture(app.canvas), 0);
     setTimeout(() => installQuickCreateCapture(app.canvas), 250);
