@@ -228,6 +228,8 @@ const TEXT = {
     optimizerCancel: ZH_BROWSER ? "\u4e2d\u65ad\u4f18\u5316" : "Stop optimization",
     optimizerDone: ZH_BROWSER ? "\u4f18\u5316\u5b8c\u6210" : "Optimization complete",
     optimizerError: ZH_BROWSER ? "\u4f18\u5316\u5931\u8d25" : "Optimization failed",
+    optimizerWrittenToSlot: ZH_BROWSER ? "\u5df2\u5199\u5165\u69fd\u4f4d\uff1a" : "Written to slot: ",
+    optimizerSlotRemoved: ZH_BROWSER ? "\u76ee\u6807\u69fd\u4f4d\u5df2\u5220\u9664\uff0c\u5df2\u4e22\u5f03\u672c\u6b21\u4f18\u5316\u7ed3\u679c" : "Target slot was deleted; the optimization result was discarded",
     promptExternalConnected: ZH_BROWSER ? "\u63d0\u793a\u8bcd\u6765\u81ea\u5916\u90e8\u6587\u672c\u8fde\u63a5" : "Prompt supplied by external text input",
     referencePromptPlaceholder: ZH_BROWSER ? "Prompt... \u8f93\u5165 @ \u5f15\u7528\u5df2\u8fde\u63a5\u7d20\u6750" : "Prompt... Type @ to reference connected media",
     mentionTitle: ZH_BROWSER ? "\u5f15\u7528\u7d20\u6750" : "Reference media",
@@ -265,6 +267,7 @@ const TEXT = {
     mediaLoaderEmpty: ZH_BROWSER ? "\u6682\u65e0\u5a92\u4f53" : "No media",
     mediaLoaderLimit: ZH_BROWSER ? "\u5df2\u8fbe\u8be5\u5206\u533a\u4e0a\u9650" : "This section is full",
     mediaLoaderUnsupported: ZH_BROWSER ? "\u53ea\u652f\u6301\u56fe\u7247\u3001\u97f3\u9891\u6216\u89c6\u9891\u6587\u4ef6" : "Only image, audio, and video files are supported",
+    mediaLoaderSolo: ZH_BROWSER ? "\u72ec\u594f\uff08\u53ea\u542f\u7528\u6b64\u9879\uff09" : "Solo (enable only this)",
     mediaViewerPreview: ZH_BROWSER ? "\u5a92\u4f53\u9884\u89c8" : "Media preview",
     mediaViewerClose: ZH_BROWSER ? "\u5173\u95ed" : "Close",
     mediaViewerOpenOriginal: ZH_BROWSER ? "\u6253\u5f00\u539f\u6587\u4ef6\u2197" : "Open original \u2197",
@@ -3083,6 +3086,7 @@ function patchGraphToPrompt() {
             const existingPromptLink = promptNode.inputs.prompt;
             const hasPromptConnection = promptLinkId != null || Array.isArray(existingPromptLink);
             if (!hasPromptConnection) {
+                node.__h3SubmittedSlotId = activeSlotId(node);
                 promptNode.inputs.prompt = buildRuntimePrompt(node, runtimeLinks);
             } else if (promptLinkId != null && (!Array.isArray(existingPromptLink) || existingPromptLink.length < 2)) {
                 // ComfyUI normally preserves connected widget inputs in graphToPrompt.
@@ -5748,8 +5752,7 @@ function syncSegmentSummary(node) {
     return true;
 }
 
-function promptTextForOptimizer(node) {
-    const doc = activePromptDoc(node);
+function promptTextForDoc(node, doc) {
     if (Array.isArray(doc?.parts)) {
         const loaderOptions = mediaLoaderReferenceOptions(node);
         if (loaderOptions) {
@@ -5762,6 +5765,14 @@ function promptTextForOptimizer(node) {
         return promptDocTextFromParts(doc.parts);
     }
     return String(getWidget(node, "prompt")?.value || "");
+}
+
+function promptTextForSlot(node, slot) {
+    return promptTextForDoc(node, slot ? getSlotDoc(slot, promptSourceMode(node)) : null);
+}
+
+function promptTextForOptimizer(node) {
+    return promptTextForDoc(node, activePromptDoc(node));
 }
 
 function contextFrameGrid(node) {
@@ -7869,11 +7880,11 @@ async function optimizeContextSegmentsIndividually({ node, sourcePrompt, commonP
     return results.join("\n\n---\n\n");
 }
 
-function notifyPromptOptimizer(message, severity = "error") {
+function notifyPromptOptimizer(message, severity = "error", summary = null) {
     const detail = String(message || "");
     const toast = app.extensionManager?.toast;
     if (toast?.add) {
-        toast.add({ severity, summary: severity === "error" ? TEXT.optimizerFailed : TEXT.optimizerSettings, detail, life: 6000 });
+        toast.add({ severity, summary: summary || (severity === "error" ? TEXT.optimizerFailed : TEXT.optimizerSettings), detail, life: 6000 });
         return;
     }
     globalThis.alert?.(detail);
@@ -8366,24 +8377,56 @@ function clearAutomaticPromptMarker(node) {
     return true;
 }
 
-function activeSlotOriginalText(node) {
-    const slot = activeSlot(node);
-    const doc = slot?.original;
+function promptSlotById(node, slotId) {
+    return (promptSlots(node) || []).find((slot) => Number(slot?.id) === Number(slotId)) || null;
+}
+
+function slotOriginalText(node, slotId) {
+    const slot = slotId == null ? activeSlot(node) : promptSlotById(node, slotId);
+    if (!slot) return "";
+    const doc = slot.original;
     if (doc && (String(doc.text || "").trim() || (Array.isArray(doc.parts) && doc.parts.length))) {
         return Array.isArray(doc.parts) ? promptDocTextFromParts(doc.parts) : String(doc.text || "");
     }
-    return String(getWidget(node, "prompt")?.value || "");
+    // Only the active slot may legitimately fall back to the prompt widget:
+    // switching slots re-renders the editor from that slot's stored document.
+    if (Number(slot.id) === Number(activeSlotId(node))) {
+        return String(getWidget(node, "prompt")?.value || "");
+    }
+    return "";
 }
 
-function applyOptimizedPrompt(node, value, { notifyGraphChange = true } = {}) {
+function activeSlotOriginalText(node) {
+    return slotOriginalText(node, activeSlotId(node));
+}
+
+function notifyOptimizerSlotWrite(node, slot) {
+    if (!slot) return;
+    notifyPromptOptimizer(`${TEXT.optimizerWrittenToSlot}${slotDisplayName(node, slot)}`, "success", TEXT.optimizerDone);
+}
+
+function applyOptimizedPrompt(node, value, { notifyGraphChange = true, slotId = null } = {}) {
     const text = String(value || "").replace(/^```(?:text)?\s*/i, "").replace(/\s*```$/, "").trim();
     const doc = { version: 1, text, parts: promptPartsFromText(node, text) };
-    const widget = getWidget(node, "prompt");
     node.properties ||= {};
+    const targetId = slotId == null ? activeSlotId(node) : Number(slotId);
+    const slot = promptSlotById(node, targetId);
+    // A result routed to an explicitly named slot is discarded if that slot is
+    // gone; never spill it into whichever slot happens to be active now.
+    if (!slot) return false;
     // Mirror the upstream contract: a fresh optimization invalidates the
     // remembered automatic marker; callers that just produced one set it again.
     clearAutomaticPromptMarker(node);
-    const slot = activeSlot(node);
+    if (targetId !== activeSlotId(node)) {
+        // Background write: keep the visible editor, undo history and source
+        // toggle of the currently active slot untouched.
+        setSlotDoc(slot, PROMPT_SOURCE_OPTIMIZED, doc);
+        node.setDirtyCanvas?.(true, true);
+        app.graph?.setDirtyCanvas?.(true, true);
+        if (notifyGraphChange) app.graph?.change?.();
+        return true;
+    }
+    const widget = getWidget(node, "prompt");
     setSlotDoc(slot, PROMPT_SOURCE_OPTIMIZED, doc);
     setPromptSourceMode(node, PROMPT_SOURCE_OPTIMIZED);
     if (widget) {
@@ -8400,6 +8443,7 @@ function applyOptimizedPrompt(node, value, { notifyGraphChange = true } = {}) {
     node.setDirtyCanvas?.(true, true);
     app.graph?.setDirtyCanvas?.(true, true);
     if (notifyGraphChange) app.graph?.change?.();
+    return true;
 }
 
 function promptOptimizerUiValue(message, name) {
@@ -8422,44 +8466,50 @@ function applyRuntimePromptOptimization(node, message) {
     }
     if (!marker || typeof marker !== "object") return;
 
-    const currentPrompt = promptTextForOptimizer(node);
+    // Route the runtime result back to the slot whose prompt was submitted;
+    // a missing record falls back to the active slot for older callers.
+    // Keep the recorded slot until the next submission so a repeated
+    // onExecuted for the same run stays idempotent instead of falling back
+    // to whichever slot is active now.
+    const submittedId = node.__h3SubmittedSlotId == null ? null : Number(node.__h3SubmittedSlotId);
+    let targetSlot = null;
+    if (submittedId != null) {
+        targetSlot = promptSlotById(node, submittedId);
+        if (!targetSlot) return;
+    } else {
+        targetSlot = activeSlot(node);
+    }
+    if (!targetSlot) return;
+    const activeTarget = Number(targetSlot.id) === Number(activeSlotId(node));
+    // Background writes leave the active source mode alone, so the duplicate
+    // check for a non-active target compares against its optimized doc.
+    const currentPrompt = activeTarget ? promptTextForOptimizer(node) : promptTextForDoc(node, targetSlot.optimized);
     const currentMarker = node.properties?.[PROMPT_AUTO_MARKER_PROP];
     if (currentPrompt === prompt && JSON.stringify(currentMarker || {}) === JSON.stringify(marker)) return;
 
-    if (node.__h3Editor) syncPromptFromEditor(node, false);
-    pushPromptHistory(node);
-    applyOptimizedPrompt(node, prompt, { notifyGraphChange: false });
+    if (activeTarget) {
+        if (node.__h3Editor) syncPromptFromEditor(node, false);
+        pushPromptHistory(node);
+    }
+    const written = applyOptimizedPrompt(node, prompt, { notifyGraphChange: false, slotId: targetSlot.id });
+    if (!written) return;
     node.properties ||= {};
     node.properties[PROMPT_AUTO_MARKER_PROP] = marker;
     node.setDirtyCanvas?.(true, true);
     app.graph?.setDirtyCanvas?.(true, true);
+    if (!activeTarget) notifyOptimizerSlotWrite(node, targetSlot);
 }
 
 async function optimizePromptFromEditor(node) {
     if (!node || node.__h3OptimizerPending || promptInputIsConnected(node)) return;
     syncPromptFromEditor(node, false);
     pushPromptHistory(node);
-    try {
-        await loadPromptOptimizerSettings();
-    } catch (error) {
-        notifyPromptOptimizer(error?.message || TEXT.settingsLoadFailed);
-        return;
-    }
-    const state = promptOptimizerState(node);
-    if (!promptOptimizerConfigured(state)) {
-        notifyPromptOptimizer(TEXT.optimizerMissing);
-        return;
-    }
-    const currentPrompt = promptTextForOptimizer(node);
-    const sourcePrompt = activeSlotOriginalText(node);
-    if (!sourcePrompt.trim()) return;
-    let resources = promptOptimizerResources(node);
-    const mediaCounts = { image: 0, video: 0, audio: 0 };
-    resources.forEach((item) => { mediaCounts[item.type] = (mediaCounts[item.type] || 0) + 1; });
-    const requestMode = canonicalOption("mode", getWidgetValue(node, "mode", MODE_IMAGE));
-    const selectedVideoSegmented = isSelectedVideoContextSegmented(node);
-    const segmentMode = requestMode === MODE_SEGMENTS || selectedVideoSegmented;
-    let selectedVideoPlan = null;
+    // Snapshot the originating slot and its original text before any await:
+    // switching or reordering slots while the request is in flight must not
+    // change where the result lands. The pending lock is also armed here so a
+    // second click while settings load cannot start a duplicate request.
+    const targetSlotId = activeSlotId(node);
+    const sourcePrompt = slotOriginalText(node, targetSlotId);
     const requestId = Symbol("h3-prompt-optimizer");
     const abortController = new AbortController();
     node.__h3OptimizerRequestId = requestId;
@@ -8469,6 +8519,32 @@ async function optimizePromptFromEditor(node) {
     setPromptOptimizerStatus(node, "loading");
     syncPromptOptimizerButton(node);
     try {
+        try {
+            await loadPromptOptimizerSettings();
+        } catch (error) {
+            if (node.__h3OptimizerRequestId !== requestId) return;
+            setPromptOptimizerStatus(node, "error");
+            notifyPromptOptimizer(error?.message || TEXT.settingsLoadFailed, "error");
+            return;
+        }
+        if (node.__h3OptimizerRequestId !== requestId) return;
+        const state = promptOptimizerState(node);
+        if (!promptOptimizerConfigured(state)) {
+            setPromptOptimizerStatus(node, "idle");
+            notifyPromptOptimizer(TEXT.optimizerMissing);
+            return;
+        }
+        if (!sourcePrompt.trim()) {
+            setPromptOptimizerStatus(node, "idle");
+            return;
+        }
+        let resources = promptOptimizerResources(node);
+        const mediaCounts = { image: 0, video: 0, audio: 0 };
+        resources.forEach((item) => { mediaCounts[item.type] = (mediaCounts[item.type] || 0) + 1; });
+        const requestMode = canonicalOption("mode", getWidgetValue(node, "mode", MODE_IMAGE));
+        const selectedVideoSegmented = isSelectedVideoContextSegmented(node);
+        const segmentMode = requestMode === MODE_SEGMENTS || selectedVideoSegmented;
+        let selectedVideoPlan = null;
         // 参考输入接在处理节点后面时，先让链上的预览节点产出这一版结果；
         // 取不到就按无图继续优化，不阻断。
         try {
@@ -8537,9 +8613,18 @@ async function optimizePromptFromEditor(node) {
             optimizationMarker = data.marker || null;
         }
         if (node.__h3OptimizerRequestId !== requestId) return;
-        applyOptimizedPrompt(node, optimizedPrompt);
+        const written = applyOptimizedPrompt(node, optimizedPrompt, { slotId: targetSlotId });
+        if (!written) {
+            setPromptOptimizerStatus(node, "idle");
+            notifyPromptOptimizer(TEXT.optimizerSlotRemoved);
+            return;
+        }
         if (optimizationMarker) node.properties[PROMPT_AUTO_MARKER_PROP] = optimizationMarker;
         setPromptOptimizerStatus(node, "success");
+        if (Number(targetSlotId) !== Number(activeSlotId(node))) {
+            const writtenSlot = promptSlotById(node, targetSlotId);
+            if (writtenSlot) notifyOptimizerSlotWrite(node, writtenSlot);
+        }
     } catch (error) {
         if (abortController.signal.aborted || node.__h3OptimizerRequestId !== requestId || error?.name === "AbortError") return;
         setPromptOptimizerStatus(node, "error");
@@ -11223,6 +11308,32 @@ function mediaLoaderBindAudioCard(card, play, audio) {
     syncAudioButton();
 }
 
+// Solo: enable the clicked item and disable every other item of the same
+// media type. The target's prior state does not matter — it always ends up
+// enabled and every sibling disabled; the other two type sections are untouched.
+function mediaLoaderSoloCard(node, card, group) {
+    const index = Number(card?.dataset?.index);
+    if (!Number.isInteger(index)) return;
+    const items = mediaLoaderReadItems(node, group);
+    const target = items[index];
+    if (!target) return;
+    const targetKey = mediaLoaderItemKey(target);
+    const next = items.map((item, itemIndex) => ({
+        ...item,
+        enabled: itemIndex === index,
+    }));
+    if (group.type === "audio" && mediaLoaderActiveAudio) {
+        const playingCard = [...(card.parentElement?.querySelectorAll(".h3-media-loader-card") || [])]
+            .find((entry) => entry.__h3MediaLoaderAudio === mediaLoaderActiveAudio);
+        if (playingCard && playingCard.dataset.itemKey !== targetKey) {
+            mediaLoaderActiveAudio.pause();
+            mediaLoaderActiveAudio = null;
+        }
+    }
+    mediaLoaderWriteItems(node, group, next);
+    mediaLoaderRender(node);
+}
+
 // Wired media can be disabled but the card itself is the wire: removing it
 // disconnects the source.
 function mediaLoaderCreateCard(node, group, item) {
@@ -11257,7 +11368,10 @@ function mediaLoaderCreateCard(node, group, item) {
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "h3-media-loader-remove";
-    remove.textContent = "\u00d7";
+    // The cross is drawn as an SVG (two 45-degree lines on a 12x12 viewBox) so
+    // it sits at the geometric centre; the "×" glyph rides the Arial baseline
+    // and reads off-centre in Chromium.
+    remove.innerHTML = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 3 9 9M9 3 3 9"/></svg>';
     remove.title = TEXT.mediaLoaderRemove;
     remove.setAttribute("aria-label", TEXT.mediaLoaderRemove);
     remove.addEventListener("pointerdown", (event) => event.stopPropagation());
@@ -11299,6 +11413,33 @@ function mediaLoaderCreateCard(node, group, item) {
         mediaLoaderRender(node);
     });
     card.append(toggle);
+
+    if (isMediaLoaderAdvanced(node)) {
+        const solo = document.createElement("button");
+        solo.type = "button";
+        solo.className = "h3-media-loader-solo";
+        solo.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><circle cx="12" cy="12" r="8.2"/><circle class="h3-media-loader-solo-core" cx="12" cy="12" r="3.2" fill="currentColor" stroke="none"/></svg>';
+        solo.title = TEXT.mediaLoaderSolo;
+        solo.setAttribute("aria-label", TEXT.mediaLoaderSolo);
+        solo.addEventListener("pointerdown", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            // preventDefault on pointerdown suppresses mousedown, so :active alone
+            // is unreliable; a pressed class keeps the press animation consistent.
+            solo.classList.add("is-pressed");
+        });
+        for (const type of ["pointerup", "pointercancel", "pointerleave"]) {
+            solo.addEventListener(type, () => solo.classList.remove("is-pressed"));
+        }
+        solo.addEventListener("mousedown", (event) => event.stopPropagation());
+        solo.addEventListener("click", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            mediaLoaderSoloCard(node, card, group);
+        });
+        card.__h3MediaLoaderSolo = solo;
+        card.append(solo);
+    }
 
     // Wired marker: a real element (not a ::before glyph) so it can own its own
     // hover state and carry a native tooltip. A pseudo-element inherits the
@@ -11390,12 +11531,13 @@ function mediaLoaderSyncGroup(node, group, items = mediaLoaderReadItems(node, gr
     let activeIndex = 0;
     items.forEach((item, index) => {
         const key = mediaLoaderItemKey(item);
-        if (item.enabled !== false) activeIndex += 1;
+        const enabled = item.enabled !== false;
+        if (enabled) activeIndex += 1;
         const card = cards.get(key) || mediaLoaderCreateCard(node, group, item);
         // A wired card may gain a previewable artifact after 获取预览; refresh
         // only the thumbnail in place so the wire, order and hover state stay.
         mediaLoaderRefreshCardPreview(node, group, card, item);
-        mediaLoaderUpdateCard(card, group, item, index, item.enabled !== false, activeIndex);
+        mediaLoaderUpdateCard(card, group, item, index, enabled, activeIndex);
         // Appending an existing card only moves it. Its image/video element stays
         // alive, so reordering another group cannot reload or flash previews.
         list.append(card);
@@ -11560,7 +11702,8 @@ function installMediaLoaderStyles() {
       .h3-media-loader-card:hover .h3-media-loader-play, .h3-media-loader-card:focus-within .h3-media-loader-play, .h3-media-loader-card.is-playing .h3-media-loader-play { opacity:1; visibility:visible; transform:scale(1); }
       .h3-media-loader-play:hover { background:#59636b; color:#fff; }
       .h3-media-loader-play:focus-visible { outline:1px solid #9aa6ae; outline-offset:1px; opacity:1; visibility:visible; }
-      .h3-media-loader-remove { position:absolute; top:-7px; right:-7px; z-index:3; width:17px; height:17px; padding:0; border:2px solid #222; border-radius:50%; background:#3b434a; color:#f1f1f1; cursor:pointer; display:flex; align-items:center; justify-content:center; font-family:Arial,sans-serif; font-size:15px; font-weight:400; line-height:1; opacity:0; visibility:hidden; transform:scale(.82); transition:opacity .15s ease, visibility .15s ease, transform .15s ease, background .15s ease; }
+      .h3-media-loader-remove { position:absolute; top:-7px; right:-7px; z-index:3; width:17px; height:17px; padding:0; border:2px solid #222; border-radius:50%; background:#3b434a; color:#f1f1f1; cursor:pointer; display:flex; align-items:center; justify-content:center; opacity:0; visibility:hidden; transform:scale(.82); transition:opacity .15s ease, visibility .15s ease, transform .15s ease, background .15s ease; }
+      .h3-media-loader-remove svg { display:block; width:11px; height:11px; pointer-events:none; }
       .h3-media-loader-card:hover .h3-media-loader-remove, .h3-media-loader-card:focus-within .h3-media-loader-remove { opacity:1; visibility:visible; transform:scale(1); }
       .h3-media-loader-remove:hover { background:#8b4242; color:#fff; }
       .h3-media-loader-toggle { position:absolute; top:-7px; left:-7px; z-index:3; width:17px; height:17px; padding:0; border:2px solid #222; border-radius:50%; background:#3b434a; color:#f1f1f1; cursor:pointer; display:flex; align-items:center; justify-content:center; opacity:0; visibility:hidden; transform:scale(.82); transition:opacity .15s ease, visibility .15s ease, transform .15s ease, background .15s ease; }
@@ -11574,12 +11717,19 @@ function installMediaLoaderStyles() {
       .h3-media-loader-preview { border:1px solid #444; border-radius:4px; background:#2a2a2a; color:#ddd; padding:4px 8px; cursor:pointer; font-size:11px; line-height:1.35; transition:background .14s ease, border-color .14s ease, color .14s ease, opacity .14s ease; }
       .h3-media-loader-preview:hover { background:#333; border-color:#666; color:#fff; }
       .h3-media-loader-preview:disabled { cursor:progress; opacity:.55; }
-      .h3-media-loader-wired-mark { position:absolute; right:-8px; bottom:-8px; z-index:4; display:none; width:16px; height:16px; padding:0; opacity:.82; cursor:help; background:center / 12px 12px no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%237ea6cb' stroke-width='1.7' stroke-linecap='round'%3E%3Cpath d='M3 13C3 6.2 10.8 9.8 13 3'/%3E%3C/svg%3E"); }
+      .h3-media-loader-wired-mark { position:absolute; left:-8px; bottom:-8px; z-index:4; display:none; width:16px; height:16px; padding:0; opacity:.82; cursor:help; background:center / 12px 12px no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%237ea6cb' stroke-width='1.7' stroke-linecap='round'%3E%3Cpath d='M3 13C3 6.2 10.8 9.8 13 3'/%3E%3C/svg%3E"); }
       .h3-media-loader-card.is-wired .h3-media-loader-wired-mark { display:block; }
       .h3-media-loader-card.is-disabled .h3-media-loader-wired-mark { opacity:.3; }
-      .h3-media-loader-card.is-wired .h3-media-loader-label,
-      .h3-media-loader-card.is-wired .h3-media-loader-duration,
-      .h3-media-loader-card.is-wired .h3-media-loader-play { right:10px; }
+      /* 接线卡序号/名称与视频时长都保持原位（左下 4px / 右下 4px），不为曲标与独奏钮让位。 */
+      .h3-media-loader-panel.is-advanced .h3-media-loader-play { left:50%; top:50%; right:auto; bottom:auto; translate:-50% -50%; }
+      .h3-media-loader-solo { position:absolute; right:-7px; bottom:-7px; z-index:3; box-sizing:border-box; width:18px; height:18px; padding:0; border:2px solid #222; border-radius:50%; background:#3b434a; color:#f1f1f1; cursor:pointer; display:flex; align-items:center; justify-content:center; font-size:0; line-height:1; opacity:0; visibility:hidden; transform:scale(.82); transition:opacity .15s ease, visibility .15s ease, transform .15s ease, background .15s ease, color .15s ease; }
+      .h3-media-loader-solo svg { display:block; width:10px; height:10px; pointer-events:none; }
+      .h3-media-loader-solo-core { transform-box:fill-box; transform-origin:center; transition:transform .14s ease; }
+      .h3-media-loader-card:hover .h3-media-loader-solo, .h3-media-loader-card:focus-within .h3-media-loader-solo { opacity:1; visibility:visible; transform:scale(1); }
+      .h3-media-loader-solo:hover { background:#59636b; color:#fff; }
+      .h3-media-loader-solo:focus-visible { outline:1px solid #9aa6ae; outline-offset:1px; opacity:1; visibility:visible; }
+      .h3-media-loader-solo:active, .h3-media-loader-solo.is-pressed { background:#2e6b5d; color:#fff; }
+      .h3-media-loader-solo:active .h3-media-loader-solo-core, .h3-media-loader-solo.is-pressed .h3-media-loader-solo-core { transform:scale(2.5625); }
     `;
 }
 
@@ -11619,7 +11769,7 @@ function installMediaLoaderNode(nodeType, nodeData) {
         mediaLoaderHideStateWidget(stateWidget);
         mediaLoaderHideStateWidget(getWidget(node, "media_slots"));
         const panel = document.createElement("div");
-        panel.className = "h3-media-loader-panel";
+        panel.className = "h3-media-loader-panel" + (advanced ? " is-advanced" : "");
         panel.dataset.dropLabel = TEXT.mediaLoaderDrop;
         installMediaLoaderFileDrop(node, panel);
         panel.addEventListener("pointerdown", (event) => event.stopPropagation());
